@@ -1,0 +1,92 @@
+# Protocol (version 1)
+
+The app starts `bin/64bit/forfeit-recorder.exe` with pipes on stdin, stdout and stderr.
+Every line on stdin is one command; every line on stdout is one event. Both are JSON objects.
+Events carry `"v": 1`. stderr is libobs's log, as plain text.
+
+Closing stdin is the same as `quit`: the helper stops any recording, closes its files and exits.
+
+## Commands
+
+A command may carry a numeric `id`; the event that answers it carries the same `id`.
+
+### `start`
+
+```json
+{
+  "op": "start", "id": 1,
+  "video": {
+    "source": "window",
+    "window": "League of Legends (TM) Client:RiotWindowClass:League of Legends.exe",
+    "cursor": true,
+    "width": 1920, "height": 1080, "outWidth": 1920, "outHeight": 1080, "fps": 60,
+    "encoder": "auto", "kbps": 12000, "keyint": 2
+  },
+  "audio": [
+    { "track": 2, "app": "League of Legends.exe" },
+    { "track": 3, "app": "Discord.exe" },
+    { "track": 4, "mic": "default", "mono": true, "db": 0 }
+  ],
+  "ring": { "dir": "D:/Videos/FORFEIT/.ring", "seconds": 10 },
+  "game": "D:/Videos/FORFEIT/2026-11-01 EUW1_7000000000/game.mp4",
+  "hotkeys": {
+    "clip": { "key": "OBS_KEY_F9", "alt": true },
+    "mark": { "key": "OBS_KEY_F10", "alt": true }
+  }
+}
+```
+
+- `video.source`: `window` (Windows Graphics Capture of one window, `title:class:exe`, matched by
+  title, else by executable), `monitor` or `test` (a plain colour, for tests that must not
+  capture anything).
+- Monitor capture (`"source": "monitor"`), all optional:
+  - `video.monitor`: OBS's id of the monitor. Empty or missing: the monitor that holds the
+    window named in `video.window` (exclusive fullscreen too), else the primary monitor.
+  - `video.method`: `auto` (default, OBS's choice), `dxgi` (Desktop Duplication: no yellow
+    border on Windows 10) or `wgc` (Windows Graphics Capture).
+  - `video.cropToWindow`: `true` crops the picture to the client area of the `video.window`
+    window (windowed League on Windows 10), measured again every second.
+- `video.encoder`: `auto` (NVENC, then AMF, then QSV, then x264) or one of those names. With
+  `auto`, an encoder that fails to start (an old driver, say) hands over to the next one.
+  Constant bitrate, a keyframe every `keyint` seconds, no B-frames.
+- `audio`: each source has its own track (2–6) and is also mixed into track 1. Opus audio.
+- `ring`: Hybrid MP4 files of `seconds` each (a multiple of `keyint`) in `dir`. The helper never
+  deletes them: the app does.
+- `game`: optional. The whole game as one Hybrid MP4 from the same encoders.
+- `hotkeys`: optional, in OBS's hotkey format. They work while another window has focus and do
+  not take the key from it.
+
+Answer: `started` with `encoder` (the OBS encoder id) and `capture`, or `error`.
+
+### `game_front`
+
+`{"op": "game_front", "front": false}` while another window is in front of the game: the
+picture goes black and the audio keeps going, so monitor capture never records what the player
+switched to. `"front": true` brings the picture back. Each recording starts in front. No answer.
+
+### `mark`
+
+`{"op": "mark", "name": "Triple kill"}` adds a chapter to the whole-game file. Answer: `marked`.
+
+### `stop`, `quit`
+
+`stop` ends the recording and closes the files (answer: `stopped`). `quit` also exits.
+
+## Events
+
+| Event | Fields |
+|---|---|
+| `ready` | `version`, `obs`, `protocol`, `encoders` (`[{name}]`), `modules` (all loaded) |
+| `started` | `encoder`, `capture`: `wgc` (window capture, or monitor capture with `wgc`), `dxgi`, `monitor` (monitor capture, method `auto`) or `test` |
+| `segment` | `file`, `start`: a new ring file began; `start` is the wall-clock time (ms since 1970) of its first frame |
+| `game` | `start`: the wall-clock time of the whole-game file's first frame |
+| `hotkey` | `name` (`clip` or `mark`), `at` (wall-clock ms); the helper also plays a short tick |
+| `stats` | every 5 s while recording: `fps`, `frames`, `lagged`, `skipped`, `dropped`, `cpu` (% of the whole CPU), `memMB`, `source` (the window is being captured) |
+| `marked`, `stopped` | |
+| `error` | `code`, `message` (`output_stopped` also has `output` and `status`) |
+
+`video.method`, `video.cropToWindow`, `game_front` and `capture` were added within version 1:
+all optional, so an app that never sends or reads them keeps working.
+
+Times in a file map to the wall clock as `start + t`: the file's timeline begins at its first
+frame.

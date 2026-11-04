@@ -1,0 +1,999 @@
+// forfeit-recorder: records a League of Legends game with libobs, the engine of OBS Studio.
+// The FORFEIT app starts it and drives it over stdin/stdout, one JSON object per line
+// (PROTOCOL.md). It owns no files beyond what it is told to write, and never decides on its
+// own what to keep: the app does.
+//
+// Copyright (C) 2026 FORFEIT
+// This program is free software; you can redistribute it and/or modify it under the terms of
+// the GNU General Public License as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version. See LICENSE.
+
+#include <obs.h>
+#include <util/base.h>
+#include <util/platform.h>
+#include <util/windows/window-helpers.h>
+
+#include <windows.h>
+#include <mmsystem.h>
+#include <psapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define RECORDER_VERSION "0.1.0"
+#define PROTOCOL_VERSION 1
+
+namespace {
+
+// ---------------------------------------------------------------- output to the app
+
+std::mutex out_mutex;
+
+/** Writes one event line to stdout and releases the data. */
+void emit(obs_data_t *data)
+{
+	std::lock_guard lock(out_mutex);
+	obs_data_set_int(data, "v", PROTOCOL_VERSION);
+	fputs(obs_data_get_json(data), stdout);
+	fputc('\n', stdout);
+	fflush(stdout);
+	obs_data_release(data);
+}
+
+obs_data_t *event(const char *name, long long id = 0)
+{
+	obs_data_t *data = obs_data_create();
+	obs_data_set_string(data, "ev", name);
+	if (id)
+		obs_data_set_int(data, "id", id);
+	return data;
+}
+
+void error(long long id, const char *code, const std::string &message)
+{
+	obs_data_t *data = event("error", id);
+	obs_data_set_string(data, "code", code);
+	obs_data_set_string(data, "message", message.c_str());
+	emit(data);
+}
+
+bool debug_log = false;
+
+// libobs's log goes to stderr, which the app keeps in its own log (debug lines only on request).
+void log_handler(int level, const char *format, va_list args, void *)
+{
+	if (level == LOG_DEBUG && !debug_log)
+		return;
+	char line[4096];
+	vsnprintf(line, sizeof(line), format, args);
+	const char *tag = level <= LOG_ERROR ? "error" : level == LOG_WARNING ? "warn" : "info";
+	std::lock_guard lock(out_mutex);
+	fprintf(stderr, "[obs:%s] %s\n", tag, line);
+	fflush(stderr);
+}
+
+// ---------------------------------------------------------------- clocks
+
+/** Wall clock, in milliseconds since 1970 (the app's Date.now()). */
+double wall_ms()
+{
+	FILETIME ft;
+	GetSystemTimePreciseAsFileTime(&ft);
+	ULARGE_INTEGER t{{ft.dwLowDateTime, ft.dwHighDateTime}};
+	return (double)(t.QuadPart - 116444736000000000ULL) / 10000.0;
+}
+
+/** libobs time (os_gettime_ns) as wall clock milliseconds. */
+double obs_ns_to_wall(uint64_t ns)
+{
+	return wall_ms() - ((double)os_gettime_ns() - (double)ns) / 1e6;
+}
+
+// ---------------------------------------------------------------- startup
+
+std::string exe_dir()
+{
+	wchar_t path[MAX_PATH];
+	DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+	std::wstring dir(path, len);
+	dir.resize(dir.find_last_of(L"\\/"));
+	char *utf8 = nullptr;
+	os_wcs_to_utf8_ptr(dir.c_str(), dir.size(), &utf8);
+	std::string result(utf8 ? utf8 : "");
+	bfree(utf8);
+	return result;
+}
+
+// The plugins shipped next to the helper, in OBS's own layout (core/<name>/<name>.dll).
+const char *const MODULES[] = {"image-source", "obs-ffmpeg", "obs-nvenc", "obs-outputs",
+			       "obs-qsv11",    "obs-x264",   "win-capture", "win-wasapi"};
+
+bool load_modules(const std::string &root)
+{
+	bool ok = true;
+	for (const char *name : MODULES) {
+		std::string bin = root + "/core/" + name + "/" + name + ".dll";
+		std::string data = root + "/core/" + name + "/data";
+		obs_module_t *module = nullptr;
+		int code = obs_open_module(&module, bin.c_str(), data.c_str());
+		if (code != MODULE_SUCCESS || !obs_init_module(module)) {
+			blog(LOG_ERROR, "Module %s failed to load (%d)", name, code);
+			ok = false;
+		}
+	}
+	obs_post_load_modules();
+	return ok;
+}
+
+bool reset_video(uint32_t base_w, uint32_t base_h, uint32_t out_w, uint32_t out_h, uint32_t fps)
+{
+	obs_video_info ovi = {};
+	ovi.graphics_module = "libobs-d3d11";
+	ovi.fps_num = fps;
+	ovi.fps_den = 1;
+	ovi.base_width = base_w;
+	ovi.base_height = base_h;
+	ovi.output_width = out_w;
+	ovi.output_height = out_h;
+	ovi.output_format = VIDEO_FORMAT_NV12;
+	ovi.adapter = 0;
+	ovi.gpu_conversion = true;
+	ovi.colorspace = VIDEO_CS_709;
+	ovi.range = VIDEO_RANGE_PARTIAL;
+	ovi.scale_type = OBS_SCALE_BICUBIC;
+	return obs_reset_video(&ovi) == OBS_VIDEO_SUCCESS;
+}
+
+// ---------------------------------------------------------------- windows and monitors
+
+/** The window named "title:class:exe", matched the way window capture matches it. */
+HWND find_window(const std::string &window)
+{
+	if (window.empty())
+		return nullptr;
+	char *cls = nullptr, *title = nullptr, *exe = nullptr;
+	ms_build_window_strings(window.c_str(), &cls, &title, &exe);
+	HWND hwnd = ms_find_window_top_level(INCLUDE_MINIMIZED, WINDOW_PRIORITY_EXE, cls, title, exe);
+	bfree(cls);
+	bfree(title);
+	bfree(exe);
+	return hwnd;
+}
+
+/** The ids monitor capture may know a monitor by, best first (duplicator-monitor-capture.c:
+ * the device interface name, else the GDI device name). */
+std::vector<std::string> monitor_ids(HMONITOR monitor)
+{
+	std::vector<std::string> ids;
+	MONITORINFOEXA mi;
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfoA(monitor, (LPMONITORINFO)&mi))
+		return ids;
+	DISPLAY_DEVICEA device;
+	device.cb = sizeof(device);
+	if (EnumDisplayDevicesA(mi.szDevice, 0, &device, EDD_GET_DEVICE_INTERFACE_NAME))
+		ids.push_back(device.DeviceID);
+	ids.push_back(mi.szDevice);
+	return ids;
+}
+
+/** monitor capture's id for the monitor that holds `window`, else for the primary monitor,
+ * taken from the source's own list so it always matches. Empty when it lists neither. */
+std::string pick_monitor(const std::string &window, HMONITOR &picked)
+{
+	std::string id;
+	obs_properties_t *props = obs_get_source_properties("monitor_capture");
+	obs_property_t *list = props ? obs_properties_get(props, "monitor_id") : nullptr;
+	HWND hwnd = find_window(window);
+	HMONITOR primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+	for (HMONITOR m : {hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) : primary, primary})
+		for (const std::string &candidate : monitor_ids(m))
+			for (size_t i = 0; id.empty() && list && i < obs_property_list_item_count(list); i++)
+				if (candidate == obs_property_list_item_string(list, i)) {
+					id = candidate;
+					picked = m;
+				}
+	obs_properties_destroy(props);
+	blog(LOG_INFO, "[recorder] monitor %s (%s)", id.c_str(),
+	     !hwnd ? "no such window: primary" : picked == primary ? "the window's, primary" : "the window's");
+	return id;
+}
+
+/** The monitor an id the app gave names, or null. */
+HMONITOR monitor_by_id(const std::string &id)
+{
+	struct Find {
+		const std::string *id;
+		HMONITOR found;
+	} find{&id, nullptr};
+	EnumDisplayMonitors(
+		nullptr, nullptr,
+		[](HMONITOR m, HDC, LPRECT, LPARAM param) -> BOOL {
+			auto *f = (Find *)param;
+			for (const std::string &candidate : monitor_ids(m))
+				if (candidate == *f->id) {
+					f->found = m;
+					return FALSE;
+				}
+			return TRUE;
+		},
+		(LPARAM)&find);
+	return find.found;
+}
+
+// ---------------------------------------------------------------- encoders
+
+// GPU first; x264 only when no GPU encoder works on this PC.
+struct EncoderFamily {
+	const char *name;
+	const char *id;
+};
+const EncoderFamily ENCODERS[] = {
+	{"nvenc", "obs_nvenc_h264_tex"},
+	{"amf", "h264_texture_amf"},
+	{"qsv", "obs_qsv11_v2"},
+	{"x264", "obs_x264"},
+};
+
+bool registered(const char *id)
+{
+	const char *type;
+	for (size_t i = 0; obs_enum_encoder_types(i, &type); i++)
+		if (strcmp(type, id) == 0)
+			return true;
+	return false;
+}
+
+/** Constant bitrate, a keyframe every `keyint` seconds and no B-frames: every frame's time in
+ * the file is its capture time, and clips cut on any keyframe. */
+obs_data_t *encoder_settings(const char *family, int kbps, int keyint)
+{
+	obs_data_t *s = obs_data_create();
+	obs_data_set_string(s, "rate_control", "CBR");
+	obs_data_set_int(s, "bitrate", kbps);
+	obs_data_set_int(s, "keyint_sec", keyint);
+	obs_data_set_string(s, "profile", "high");
+	if (strcmp(family, "nvenc") == 0) {
+		obs_data_set_string(s, "preset", "p5");
+		obs_data_set_string(s, "tune", "hq");
+		obs_data_set_string(s, "multipass", "qres");
+		obs_data_set_int(s, "bf", 0);
+	} else if (strcmp(family, "amf") == 0) {
+		obs_data_set_string(s, "preset", "quality");
+		obs_data_set_int(s, "bf", 0);
+	} else if (strcmp(family, "qsv") == 0) {
+		obs_data_set_string(s, "target_usage", "TU4");
+		obs_data_set_int(s, "bframes", 0);
+	} else {
+		obs_data_set_string(s, "preset", "veryfast");
+		obs_data_set_string(s, "x264opts", "bframes=0");
+	}
+	return s;
+}
+
+// ---------------------------------------------------------------- the recording
+
+struct Recording {
+	obs_scene_t *scene = nullptr;
+	obs_source_t *video = nullptr;
+	obs_sceneitem_t *item = nullptr;
+	const char *capture = ""; // what records the picture, for `started`
+	// Monitor capture cropped to the game's window (Windows 10, windowed League).
+	bool crop_to_window = false;
+	std::string window;
+	HMONITOR monitor = nullptr;
+	std::vector<obs_source_t *> audio;
+	obs_encoder_t *venc = nullptr;
+	std::vector<obs_encoder_t *> aenc;
+	obs_output_t *ring = nullptr;
+	obs_output_t *game = nullptr;
+	obs_hotkey_id hotkeys[2] = {OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
+
+	// The ring output's file splits. We ask for each one ourselves on the first keyframe at or
+	// past `max_time`: OBS's own rule splits only on a keyframe landing within 1 ms of it, and a
+	// real game's keyframes drift off that, so the ring became one file for the whole game.
+	std::mutex split_mutex;
+	bool have_first = false;
+	int64_t file_start = 0;
+	int64_t max_time = 0;
+	std::deque<double> starts;
+	std::string first_path;
+	std::atomic<bool> game_started{false};
+};
+
+Recording *rec = nullptr;
+std::atomic<bool> recording{false};
+// Guards `rec` between the command thread (start, stop) and the stats thread.
+std::mutex rec_mutex;
+
+/** Crops the monitor picture to the game window's client area on that monitor. A window that
+ * is gone, minimized or elsewhere keeps the last crop. */
+void update_crop(Recording *r)
+{
+	if (!r->crop_to_window || !r->monitor)
+		return;
+	HWND hwnd = find_window(r->window);
+	if (!hwnd || IsIconic(hwnd))
+		return;
+	RECT client;
+	POINT origin{0, 0};
+	if (!GetClientRect(hwnd, &client) || !ClientToScreen(hwnd, &origin))
+		return;
+	RECT win{origin.x, origin.y, origin.x + client.right, origin.y + client.bottom}, in;
+	MONITORINFO mi = {sizeof(mi)};
+	if (!GetMonitorInfoW(r->monitor, &mi) || !IntersectRect(&in, &win, &mi.rcMonitor))
+		return;
+	const RECT &m = mi.rcMonitor;
+	uint32_t sw = obs_source_get_width(r->video), sh = obs_source_get_height(r->video);
+	if (!sw || !sh)
+		return;
+	// The source's pixels may differ from the desktop's coordinates (scaling): crop in its own.
+	double sx = (double)sw / (m.right - m.left), sy = (double)sh / (m.bottom - m.top);
+	obs_sceneitem_crop crop{(int)lround((in.left - m.left) * sx), (int)lround((in.top - m.top) * sy),
+				(int)lround((m.right - in.right) * sx), (int)lround((m.bottom - in.bottom) * sy)};
+	obs_sceneitem_set_crop(r->item, &crop);
+}
+
+void ring_packet(obs_output_t *, encoder_packet *pkt, encoder_packet_time *time, void *param)
+{
+	auto *r = static_cast<Recording *>(param);
+	if (pkt->type != OBS_ENCODER_VIDEO || pkt->track_idx != 0 || !pkt->keyframe)
+		return;
+	// When the frame was rendered; without it (never seen), when its packet came out.
+	double wall = time ? obs_ns_to_wall(time->cts) : wall_ms();
+	std::lock_guard lock(r->split_mutex);
+	if (!r->have_first) {
+		r->have_first = true;
+		r->file_start = pkt->dts_usec;
+		obs_data_t *data = event("segment");
+		obs_data_set_string(data, "file", r->first_path.c_str());
+		obs_data_set_double(data, "start", wall);
+		emit(data);
+		return;
+	}
+	if (pkt->dts_usec - r->file_start >= r->max_time - 1000) {
+		// Runs just before the output takes this packet, so the new file starts on it.
+		calldata_t cd = {};
+		proc_handler_call(obs_output_get_proc_handler(r->ring), "split_file", &cd);
+		calldata_free(&cd);
+		r->file_start = pkt->dts_usec;
+		r->starts.push_back(wall);
+	}
+}
+
+/** The whole-game file's first frame, once: marks on it are placed from this time. */
+void game_packet(obs_output_t *, encoder_packet *pkt, encoder_packet_time *time, void *param)
+{
+	auto *r = static_cast<Recording *>(param);
+	if (pkt->type != OBS_ENCODER_VIDEO || pkt->track_idx != 0 || !pkt->keyframe || r->game_started)
+		return;
+	r->game_started = true;
+	obs_data_t *data = event("game");
+	obs_data_set_double(data, "start", time ? obs_ns_to_wall(time->cts) : wall_ms());
+	emit(data);
+}
+
+void ring_file_changed(void *param, calldata_t *cd)
+{
+	auto *r = static_cast<Recording *>(param);
+	double start = 0;
+	{
+		std::lock_guard lock(r->split_mutex);
+		if (!r->starts.empty()) {
+			start = r->starts.front();
+			r->starts.pop_front();
+		}
+	}
+	obs_data_t *data = event("segment");
+	obs_data_set_string(data, "file", calldata_string(cd, "next_file"));
+	if (start)
+		obs_data_set_double(data, "start", start);
+	emit(data);
+}
+
+void output_stopped(void *param, calldata_t *cd)
+{
+	auto *name = static_cast<const char *>(param);
+	long long code = calldata_int(cd, "code");
+	if (code == OBS_OUTPUT_SUCCESS)
+		return;
+	const char *last = obs_output_get_last_error(static_cast<obs_output_t *>(calldata_ptr(cd, "output")));
+	obs_data_t *data = event("error");
+	obs_data_set_string(data, "code", "output_stopped");
+	obs_data_set_string(data, "output", name);
+	obs_data_set_int(data, "status", code);
+	obs_data_set_string(data, "message", last ? last : "");
+	emit(data);
+}
+
+/** A short two-note tick, built once as a WAV in memory: the player hears that a key worked
+ * without looking away from the game. It plays on the default device, which is never captured
+ * (only the chosen apps are). */
+const std::vector<char> &chime()
+{
+	static std::vector<char> wav = [] {
+		const int rate = 44100, samples = rate / 8;
+		std::vector<int16_t> pcm(samples);
+		for (int i = 0; i < samples; i++) {
+			double t = (double)i / rate, freq = i < samples / 2 ? 880.0 : 1320.0;
+			double fade = std::min(1.0, std::min(i, samples - i) / (rate * 0.01));
+			pcm[i] = (int16_t)(sin(2 * 3.141592653589793 * freq * t) * fade * 6000);
+		}
+		auto u32 = [](std::vector<char> &v, uint32_t x) { v.insert(v.end(), (char *)&x, (char *)&x + 4); };
+		auto u16 = [](std::vector<char> &v, uint16_t x) { v.insert(v.end(), (char *)&x, (char *)&x + 2); };
+		std::vector<char> w;
+		uint32_t bytes = samples * 2;
+		w.insert(w.end(), {'R', 'I', 'F', 'F'});
+		u32(w, 36 + bytes);
+		w.insert(w.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+		u32(w, 16);
+		u16(w, 1);
+		u16(w, 1);
+		u32(w, rate);
+		u32(w, rate * 2);
+		u16(w, 2);
+		u16(w, 16);
+		w.insert(w.end(), {'d', 'a', 't', 'a'});
+		u32(w, bytes);
+		w.insert(w.end(), (char *)pcm.data(), (char *)pcm.data() + bytes);
+		return w;
+	}();
+	return wav;
+}
+
+void hotkey_pressed(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+	if (!pressed)
+		return;
+	PlaySoundA(chime().data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+	obs_data_t *ev = event("hotkey");
+	obs_data_set_string(ev, "name", static_cast<const char *>(data));
+	obs_data_set_double(ev, "at", wall_ms());
+	emit(ev);
+}
+
+const char *const HOTKEYS[] = {"clip", "mark"};
+
+void bind_hotkeys(Recording *r, obs_data_t *keys)
+{
+	for (int i = 0; i < 2; i++) {
+		obs_data_t *combo = obs_data_get_obj(keys, HOTKEYS[i]);
+		if (!combo)
+			continue;
+		r->hotkeys[i] = obs_hotkey_register_frontend(HOTKEYS[i], HOTKEYS[i], hotkey_pressed,
+							     (void *)HOTKEYS[i]);
+		obs_data_array_t *bindings = obs_data_array_create();
+		obs_data_array_push_back(bindings, combo);
+		obs_hotkey_load(r->hotkeys[i], bindings);
+		obs_data_array_release(bindings);
+		obs_data_release(combo);
+	}
+}
+
+void release(Recording *r)
+{
+	for (obs_hotkey_id id : r->hotkeys)
+		if (id != OBS_INVALID_HOTKEY_ID)
+			obs_hotkey_unregister(id);
+	if (r->game)
+		obs_output_remove_packet_callback(r->game, game_packet, r);
+	if (r->ring) {
+		obs_output_remove_packet_callback(r->ring, ring_packet, r);
+		signal_handler_disconnect(obs_output_get_signal_handler(r->ring), "file_changed", ring_file_changed,
+					  r);
+	}
+	obs_output_release(r->ring);
+	obs_output_release(r->game);
+	obs_encoder_release(r->venc);
+	for (obs_encoder_t *e : r->aenc)
+		obs_encoder_release(e);
+	for (uint32_t channel = 0; channel < 1 + r->audio.size(); channel++)
+		obs_set_output_source(channel, nullptr);
+	for (obs_source_t *s : r->audio)
+		obs_source_release(s);
+	obs_source_release(r->video);
+	obs_scene_release(r->scene);
+	delete r;
+}
+
+void wait_inactive(obs_output_t *output)
+{
+	for (int i = 0; output && obs_output_active(output) && i < 200; i++)
+		os_sleep_ms(50);
+}
+
+void stop_recording()
+{
+	if (!rec)
+		return;
+	recording = false;
+	if (rec->ring)
+		obs_output_stop(rec->ring);
+	if (rec->game)
+		obs_output_stop(rec->game);
+	wait_inactive(rec->ring);
+	wait_inactive(rec->game);
+	std::lock_guard lock(rec_mutex);
+	release(rec);
+	rec = nullptr;
+}
+
+long long int_in(obs_data_t *data, const char *key, long long min, long long max, long long fallback)
+{
+	if (!obs_data_has_user_value(data, key))
+		return fallback;
+	long long v = obs_data_get_int(data, key);
+	return v < min || v > max ? -1 : v;
+}
+
+/** The video source the app asked for: the game's window, a monitor, or OBS's colour (tests). */
+obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &why)
+{
+	std::string kind = obs_data_get_string(video, "source");
+	r->window = obs_data_get_string(video, "window");
+	obs_data_t *s = obs_data_create();
+	obs_source_t *source = nullptr;
+	if (kind == "window") {
+		if (r->window.empty()) {
+			why = "video.window is required";
+		} else {
+			obs_data_set_string(s, "window", r->window.c_str());
+			obs_data_set_int(s, "method", 2); // Windows Graphics Capture
+			obs_data_set_int(s, "priority", WINDOW_PRIORITY_EXE);
+			obs_data_set_bool(s, "cursor", obs_data_get_bool(video, "cursor"));
+			obs_data_set_bool(s, "client_area", true);
+			source = obs_source_create_private("window_capture", "game", s);
+			r->capture = "wgc";
+		}
+	} else if (kind == "monitor") {
+		// monitor_capture's methods: 0 auto, 1 DXGI Desktop Duplication (no yellow border on
+		// Windows 10), 2 Windows Graphics Capture.
+		std::string method = obs_data_get_string(video, "method");
+		int m = method.empty() || method == "auto" ? 0 : method == "dxgi" ? 1 : method == "wgc" ? 2 : -1;
+		std::string id = obs_data_get_string(video, "monitor");
+		// No id: the monitor League is on (exclusive fullscreen included), else the primary.
+		if (id.empty())
+			id = pick_monitor(r->window, r->monitor);
+		else
+			r->monitor = monitor_by_id(id);
+		r->crop_to_window = obs_data_get_bool(video, "cropToWindow");
+		if (m < 0) {
+			why = "video.method must be auto, dxgi or wgc";
+		} else if (id.empty()) {
+			why = "no monitor to capture";
+		} else if (r->crop_to_window && r->window.empty()) {
+			why = "video.cropToWindow needs video.window";
+		} else {
+			obs_data_set_string(s, "monitor_id", id.c_str());
+			obs_data_set_int(s, "method", m);
+			obs_data_set_bool(s, "capture_cursor", obs_data_get_bool(video, "cursor"));
+			source = obs_source_create_private("monitor_capture", "game", s);
+			r->capture = m == 1 ? "dxgi" : m == 2 ? "wgc" : "monitor";
+		}
+	} else if (kind == "test") {
+		obs_data_set_int(s, "color", 0xFF2D6B3A);
+		obs_data_set_int(s, "width", obs_data_get_int(video, "width"));
+		obs_data_set_int(s, "height", obs_data_get_int(video, "height"));
+		source = obs_source_create_private(obs_get_latest_input_type_id("color_source"), "game", s);
+		r->capture = "test";
+	} else {
+		why = "video.source must be window, monitor or test";
+	}
+	obs_data_release(s);
+	return source;
+}
+
+/** One audio source on its own track (2-6), also mixed into track 1. */
+obs_source_t *make_audio_source(obs_data_t *a, std::string &why)
+{
+	long long track = int_in(a, "track", 2, 6, -1);
+	if (track < 0) {
+		why = "audio.track must be 2-6";
+		return nullptr;
+	}
+	obs_data_t *s = obs_data_create();
+	obs_source_t *source = nullptr;
+	std::string name = "track" + std::to_string(track);
+	if (obs_data_has_user_value(a, "app")) {
+		// Matched by executable: "title:class:exe" with an empty title and class.
+		std::string window = std::string("::") + obs_data_get_string(a, "app");
+		obs_data_set_string(s, "window", window.c_str());
+		obs_data_set_int(s, "priority", 2);
+		source = obs_source_create_private("wasapi_process_output_capture", name.c_str(), s);
+	} else if (obs_data_has_user_value(a, "mic")) {
+		obs_data_set_string(s, "device_id", obs_data_get_string(a, "mic"));
+		source = obs_source_create_private("wasapi_input_capture", name.c_str(), s);
+		if (source && obs_data_get_bool(a, "mono"))
+			obs_source_set_flags(source, OBS_SOURCE_FLAG_FORCE_MONO);
+	} else {
+		why = "audio entries need app or mic";
+	}
+	obs_data_release(s);
+	if (source) {
+		obs_source_set_audio_mixers(source, 1u | (1u << (track - 1)));
+		double db = obs_data_get_double(a, "db");
+		obs_source_set_volume(source, (float)pow(10.0, db / 20.0));
+	}
+	return source;
+}
+
+obs_output_t *make_output(const char *name, obs_data_t *settings, Recording *r)
+{
+	obs_output_t *out = obs_output_create("mp4_output", name, settings, nullptr);
+	if (!out)
+		return nullptr;
+	obs_output_set_video_encoder(out, r->venc);
+	for (size_t i = 0; i < r->aenc.size(); i++)
+		obs_output_set_audio_encoder(out, r->aenc[i], i);
+	signal_handler_connect(obs_output_get_signal_handler(out), "stop", output_stopped, (void *)name);
+	return out;
+}
+
+std::string join(const std::string &dir, const std::string &file)
+{
+	return dir.empty() || dir.back() == '/' || dir.back() == '\\' ? dir + file : dir + "/" + file;
+}
+
+void start_recording(long long id, obs_data_t *cmd)
+{
+	if (rec) {
+		error(id, "busy", "already recording");
+		return;
+	}
+	obs_data_t *video = obs_data_get_obj(cmd, "video");
+	obs_data_t *ring = obs_data_get_obj(cmd, "ring");
+	obs_data_array_t *audio = obs_data_get_array(cmd, "audio");
+	obs_data_t *hotkeys = obs_data_get_obj(cmd, "hotkeys");
+	std::string why;
+	auto *r = new Recording();
+
+	do {
+		if (!video || !ring) {
+			why = "video and ring are required";
+			break;
+		}
+		long long w = int_in(video, "width", 320, 7680, 1920);
+		long long h = int_in(video, "height", 240, 4320, 1080);
+		long long ow = int_in(video, "outWidth", 320, 7680, w);
+		long long oh = int_in(video, "outHeight", 240, 4320, h);
+		long long fps = int_in(video, "fps", 24, 240, 60);
+		long long kbps = int_in(video, "kbps", 500, 100000, 12000);
+		long long keyint = int_in(video, "keyint", 1, 10, 2);
+		long long segment = int_in(ring, "seconds", 2, 60, 10);
+		std::string dir = obs_data_get_string(ring, "dir");
+		if (w < 0 || h < 0 || ow < 0 || oh < 0 || fps < 0 || kbps < 0 || keyint < 0 || segment < 0 ||
+		    segment % keyint != 0) {
+			why = "a number is out of range (segment must be a multiple of keyint)";
+			break;
+		}
+		if (dir.empty() || os_mkdirs(dir.c_str()) == MKDIR_ERROR) {
+			why = "ring.dir cannot be created";
+			break;
+		}
+		if (!reset_video((uint32_t)w, (uint32_t)h, (uint32_t)ow, (uint32_t)oh, (uint32_t)fps)) {
+			why = "video could not start on this GPU";
+			break;
+		}
+
+		r->video = make_video_source(video, r, why);
+		if (!r->video)
+			break;
+		r->scene = obs_scene_create_private("scene");
+		r->item = obs_scene_add(r->scene, r->video);
+		vec2 bounds{(float)w, (float)h};
+		obs_sceneitem_set_bounds_type(r->item, OBS_BOUNDS_SCALE_INNER);
+		obs_sceneitem_set_bounds_alignment(r->item, OBS_ALIGN_CENTER);
+		obs_sceneitem_set_bounds(r->item, &bounds);
+		obs_set_output_source(0, obs_scene_get_source(r->scene));
+
+		for (size_t i = 0; audio && i < obs_data_array_count(audio) && why.empty(); i++) {
+			obs_data_t *a = obs_data_array_item(audio, i);
+			obs_source_t *s = make_audio_source(a, why);
+			obs_data_release(a);
+			if (s) {
+				r->audio.push_back(s);
+				obs_set_output_source((uint32_t)r->audio.size(), s);
+			}
+		}
+		if (!why.empty())
+			break;
+
+		// Track 1 is the mix; each source also has its own track.
+		size_t tracks = 1;
+		for (obs_source_t *s : r->audio) {
+			uint32_t mixers = obs_source_get_audio_mixers(s);
+			for (size_t t = 1; t < MAX_AUDIO_MIXES; t++)
+				if (mixers & (1u << t))
+					tracks = std::max(tracks, t + 1);
+		}
+		for (size_t t = 0; t < tracks; t++) {
+			obs_data_t *as = obs_data_create();
+			obs_data_set_int(as, "bitrate", t == 0 ? 192 : 128);
+			std::string name = "audio" + std::to_string(t + 1);
+			obs_encoder_t *e = obs_audio_encoder_create("ffmpeg_opus", name.c_str(), as, t, nullptr);
+			obs_data_release(as);
+			if (!e) {
+				why = "the audio encoder could not be created";
+				break;
+			}
+			obs_encoder_set_audio(e, obs_get_audio());
+			r->aenc.push_back(e);
+		}
+		if (!why.empty())
+			break;
+
+		// The ring: short files that the app cuts clips from and deletes when they are old.
+		char *first = os_generate_formatted_filename("mp4", false, "seg-%CCYY%MM%DD-%hh%mm%ss");
+		r->first_path = join(dir, first);
+		bfree(first);
+		r->max_time = segment * 1000000LL;
+		obs_data_t *rs = obs_data_create();
+		obs_data_set_string(rs, "path", r->first_path.c_str());
+		obs_data_set_string(rs, "directory", dir.c_str());
+		obs_data_set_string(rs, "format", "seg-%CCYY%MM%DD-%hh%mm%ss");
+		obs_data_set_string(rs, "extension", "mp4");
+		// Split on, but no max_time_sec: ring_packet asks for every split.
+		obs_data_set_bool(rs, "split_file", true);
+		r->ring = make_output("ring", rs, r);
+		obs_data_release(rs);
+		if (!r->ring) {
+			why = "the ring output could not be created";
+			break;
+		}
+		obs_output_add_packet_callback(r->ring, ring_packet, r);
+		signal_handler_connect(obs_output_get_signal_handler(r->ring), "file_changed", ring_file_changed, r);
+
+		// The whole game, when asked: one Hybrid MP4 from the same encoders.
+		const char *game = obs_data_get_string(cmd, "game");
+		if (*game) {
+			obs_data_t *gs = obs_data_create();
+			obs_data_set_string(gs, "path", game);
+			r->game = make_output("game", gs, r);
+			obs_data_release(gs);
+			if (!r->game) {
+				why = "the game output could not be created";
+				break;
+			}
+			obs_output_add_packet_callback(r->game, game_packet, r);
+		}
+
+		// The first encoder the ring starts with. With "auto", one that is registered but fails
+		// to open (NVENC on an old driver, say) hands over to the next in the table.
+		const char *wanted = obs_data_get_string(video, "encoder");
+		bool any = !*wanted || strcmp(wanted, "auto") == 0;
+		bool started = false;
+		why = "no encoder available";
+		for (const auto &e : ENCODERS) {
+			if ((!any && strcmp(wanted, e.name) != 0) || !registered(e.id))
+				continue;
+			obs_data_t *vs = encoder_settings(e.name, (int)kbps, (int)keyint);
+			obs_encoder_t *venc = obs_video_encoder_create(e.id, "video", vs, nullptr);
+			obs_data_release(vs);
+			if (!venc) {
+				why = std::string("the ") + e.name + " encoder could not be created";
+				blog(LOG_WARNING, "[recorder] %s", why.c_str());
+				continue;
+			}
+			obs_encoder_set_video(venc, obs_get_video());
+			obs_output_set_video_encoder(r->ring, venc);
+			if (r->game)
+				obs_output_set_video_encoder(r->game, venc);
+			obs_encoder_release(r->venc); // the one that failed before, now held by nothing
+			r->venc = venc;
+			if (obs_output_start(r->ring)) {
+				started = true;
+				break;
+			}
+			const char *last = obs_output_get_last_error(r->ring);
+			why = std::string("the ring could not start with ") + e.name + ": " + (last ? last : "");
+			blog(LOG_WARNING, "[recorder] %s", why.c_str());
+		}
+		if (!started)
+			break;
+		why.clear();
+		if (r->game && !obs_output_start(r->game)) {
+			const char *last = obs_output_get_last_error(r->game);
+			why = std::string("the game file could not start: ") + (last ? last : "");
+			obs_output_stop(r->ring);
+			wait_inactive(r->ring);
+			break;
+		}
+		if (hotkeys)
+			bind_hotkeys(r, hotkeys);
+	} while (false);
+
+	obs_data_release(video);
+	obs_data_release(ring);
+	obs_data_array_release(audio);
+	obs_data_release(hotkeys);
+
+	if (!why.empty()) {
+		release(r);
+		error(id, "start_failed", why);
+		return;
+	}
+	update_crop(r);
+	{
+		std::lock_guard lock(rec_mutex);
+		rec = r;
+	}
+	recording = true;
+	obs_data_t *ok = event("started", id);
+	obs_data_set_string(ok, "encoder", obs_encoder_get_id(r->venc));
+	obs_data_set_string(ok, "capture", r->capture);
+	emit(ok);
+}
+
+/** The game in front or not. Behind it, the picture is black (audio goes on), so monitor
+ * capture never records what the player alt-tabbed to. */
+void game_front(long long id, obs_data_t *cmd)
+{
+	if (!obs_data_has_user_value(cmd, "front"))
+		error(id, "bad_command", "game_front needs front");
+	else if (rec)
+		obs_sceneitem_set_visible(rec->item, obs_data_get_bool(cmd, "front"));
+}
+
+void add_mark(long long id, obs_data_t *cmd)
+{
+	if (!rec || !rec->game) {
+		error(id, "no_game", "no whole-game file is being written");
+		return;
+	}
+	calldata_t cd = {};
+	calldata_set_string(&cd, "chapter_name", obs_data_get_string(cmd, "name"));
+	proc_handler_call(obs_output_get_proc_handler(rec->game), "add_chapter", &cd);
+	calldata_free(&cd);
+	emit(event("marked", id));
+}
+
+// ---------------------------------------------------------------- stats
+
+/** Every few seconds while recording: frames, drops and what the helper costs. */
+void stats_loop(std::atomic<bool> &running)
+{
+	uint32_t last_lagged = obs_get_lagged_frames();
+	uint32_t last_total = obs_get_total_frames();
+	uint32_t last_skipped = 0;
+	ULONGLONG last_cpu = 0, last_tick = GetTickCount64();
+	const int cores = (int)std::thread::hardware_concurrency();
+	int tick = 0;
+	while (running) {
+		os_sleep_ms(250);
+		if (++tick % 4 == 0) { // the game's window may move or resize: re-crop once a second
+			std::lock_guard lock(rec_mutex);
+			if (rec)
+				update_crop(rec);
+		}
+		if (tick % 20)
+			continue;
+		FILETIME created, exited, kernel, user;
+		GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+		ULONGLONG cpu = ((ULONGLONG)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
+				((ULONGLONG)user.dwHighDateTime << 32 | user.dwLowDateTime);
+		ULONGLONG now = GetTickCount64();
+		double cpu_pct = last_cpu ? (double)(cpu - last_cpu) / 1e4 / (double)(now - last_tick) / cores * 100
+					  : 0;
+		last_cpu = cpu;
+		last_tick = now;
+		std::lock_guard lock(rec_mutex);
+		if (!recording || !rec)
+			continue;
+		PROCESS_MEMORY_COUNTERS_EX mem = {sizeof(mem)};
+		GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&mem, sizeof(mem));
+		uint32_t lagged = obs_get_lagged_frames(), total = obs_get_total_frames();
+		uint32_t skipped = video_output_get_skipped_frames(obs_get_video());
+		obs_data_t *data = event("stats");
+		obs_data_set_double(data, "fps", obs_get_active_fps());
+		obs_data_set_int(data, "frames", total - last_total);
+		obs_data_set_int(data, "lagged", lagged - last_lagged);
+		obs_data_set_int(data, "skipped", skipped - last_skipped);
+		obs_data_set_int(data, "dropped", rec->ring ? obs_output_get_frames_dropped(rec->ring) : 0);
+		obs_data_set_double(data, "cpu", cpu_pct);
+		obs_data_set_int(data, "memMB", (long long)(mem.PrivateUsage >> 20));
+		obs_data_set_bool(data, "source", obs_source_get_width(rec->video) > 0);
+		emit(data);
+		last_lagged = lagged;
+		last_total = total;
+		last_skipped = skipped;
+	}
+}
+
+} // namespace
+
+int main()
+{
+	// libobs finds its data and helpers relative to the working directory.
+	// Physical pixels everywhere, like OBS: window and monitor rects match what is captured.
+	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+	std::string root = exe_dir();
+	SetCurrentDirectoryA(root.c_str());
+	root += "/../..";
+	debug_log = GetEnvironmentVariableA("FORFEIT_RECORDER_DEBUG", nullptr, 0) > 0;
+	base_set_log_handler(log_handler, nullptr);
+
+	if (!obs_startup("en-US", nullptr, nullptr)) {
+		error(0, "startup", "libobs could not start");
+		return 1;
+	}
+	obs_audio_info2 oai = {};
+	oai.samples_per_sec = 48000;
+	oai.speakers = SPEAKERS_STEREO;
+	if (!obs_reset_audio2(&oai) || !reset_video(1920, 1080, 1920, 1080, 60)) {
+		error(0, "startup", "audio or video could not start");
+		obs_shutdown();
+		return 1;
+	}
+	bool all_modules = load_modules(root);
+	// The helper never has focus: its keys work while the game has it.
+	obs_hotkey_enable_background_press(true);
+
+	obs_data_t *ready = event("ready");
+	obs_data_set_string(ready, "version", RECORDER_VERSION);
+	obs_data_set_string(ready, "obs", obs_get_version_string());
+	obs_data_set_int(ready, "protocol", PROTOCOL_VERSION);
+	obs_data_set_bool(ready, "modules", all_modules);
+	obs_data_array_t *encoders = obs_data_array_create();
+	for (const auto &e : ENCODERS)
+		if (registered(e.id)) {
+			obs_data_t *item = obs_data_create();
+			obs_data_set_string(item, "name", e.name);
+			obs_data_array_push_back(encoders, item);
+			obs_data_release(item);
+		}
+	obs_data_set_array(ready, "encoders", encoders);
+	obs_data_array_release(encoders);
+	emit(ready);
+
+	std::atomic<bool> running{true};
+	std::thread stats(stats_loop, std::ref(running));
+
+	// One command per line until "quit" or until the app closes our stdin (it quit or died).
+	std::string line;
+	while (std::getline(std::cin, line)) {
+		if (line.rfind("\xEF\xBB\xBF", 0) == 0) // a UTF-8 BOM some callers' pipes begin with
+			line.erase(0, 3);
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+		if (line.empty())
+			continue;
+		obs_data_t *cmd = obs_data_create_from_json(line.c_str());
+		if (!cmd) {
+			error(0, "bad_json", "not a JSON object");
+			continue;
+		}
+		long long id = obs_data_get_int(cmd, "id");
+		std::string op = obs_data_get_string(cmd, "op");
+		if (op == "start")
+			start_recording(id, cmd);
+		else if (op == "stop") {
+			stop_recording();
+			emit(event("stopped", id));
+		} else if (op == "mark")
+			add_mark(id, cmd);
+		else if (op == "game_front")
+			game_front(id, cmd);
+		else if (op == "quit") {
+			obs_data_release(cmd);
+			break;
+		} else
+			error(id, "unknown_op", op);
+		obs_data_release(cmd);
+	}
+
+	stop_recording();
+	running = false;
+	stats.join();
+	obs_shutdown();
+	return 0;
+}

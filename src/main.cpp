@@ -14,6 +14,7 @@
 #include <util/windows/window-helpers.h>
 
 #include <windows.h>
+#include <objbase.h>
 #include <mmsystem.h>
 #include <psapi.h>
 
@@ -30,7 +31,7 @@
 #include <thread>
 #include <vector>
 
-#define RECORDER_VERSION "0.1.0"
+#define RECORDER_VERSION "0.1.1"
 #define PROTOCOL_VERSION 1
 
 namespace {
@@ -275,7 +276,9 @@ obs_data_t *encoder_settings(const char *family, int kbps, int keyint)
 		obs_data_set_bool(s, "adaptive_quantization", false);
 		obs_data_set_int(s, "bf", 0);
 	} else if (strcmp(family, "amf") == 0) {
-		obs_data_set_string(s, "preset", "quality");
+		// Balanced, AMD's preset for recording and streaming: "quality", the heaviest, kept a
+		// Radeon RX 9060 XT's video encoder 50 % busy at 1080p60 (11-05). Same bitrate.
+		obs_data_set_string(s, "preset", "balanced");
 		obs_data_set_int(s, "bf", 0);
 	} else if (strcmp(family, "qsv") == 0) {
 		obs_data_set_string(s, "target_usage", "TU4");
@@ -599,6 +602,39 @@ obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &wh
 	return source;
 }
 
+/** The microphones as wasapi_input_capture lists them (id, name), its "default" first. */
+std::vector<std::pair<std::string, std::string>> mic_list()
+{
+	// Its list comes from Windows' device enumerator, which needs COM on this thread.
+	HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	std::vector<std::pair<std::string, std::string>> mics;
+	obs_properties_t *props = obs_get_source_properties("wasapi_input_capture");
+	obs_property_t *list = props ? obs_properties_get(props, "device_id") : nullptr;
+	for (size_t i = 0; list && i < obs_property_list_item_count(list); i++)
+		mics.emplace_back(obs_property_list_item_string(list, i), obs_property_list_item_name(list, i));
+	obs_properties_destroy(props);
+	if (SUCCEEDED(com))
+		CoUninitialize();
+	return mics;
+}
+
+/** "mics": the microphones the app may name in an audio entry's "mic". */
+void list_mics(long long id)
+{
+	obs_data_t *data = event("mics", id);
+	obs_data_array_t *items = obs_data_array_create();
+	for (const auto &[device, name] : mic_list()) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "id", device.c_str());
+		obs_data_set_string(item, "name", name.c_str());
+		obs_data_array_push_back(items, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(data, "mics", items);
+	obs_data_array_release(items);
+	emit(data);
+}
+
 /** One audio source on its own track (2-6), also mixed into track 1. */
 obs_source_t *make_audio_source(obs_data_t *a, std::string &why)
 {
@@ -617,7 +653,18 @@ obs_source_t *make_audio_source(obs_data_t *a, std::string &why)
 		obs_data_set_int(s, "priority", 2);
 		source = obs_source_create_private("wasapi_process_output_capture", name.c_str(), s);
 	} else if (obs_data_has_user_value(a, "mic")) {
-		obs_data_set_string(s, "device_id", obs_data_get_string(a, "mic"));
+		// A microphone that is gone (unplugged) records silence: Windows' default instead.
+		std::string device = obs_data_get_string(a, "mic");
+		if (device != "default") {
+			bool found = false;
+			for (const auto &m : mic_list())
+				found = found || m.first == device;
+			if (!found) {
+				blog(LOG_WARNING, "[recorder] mic %s not found: the default one", device.c_str());
+				device = "default";
+			}
+		}
+		obs_data_set_string(s, "device_id", device.c_str());
 		source = obs_source_create_private("wasapi_input_capture", name.c_str(), s);
 		if (source && obs_data_get_bool(a, "mono"))
 			obs_source_set_flags(source, OBS_SOURCE_FLAG_FORCE_MONO);
@@ -989,6 +1036,8 @@ int main()
 			add_mark(id, cmd);
 		else if (op == "game_front")
 			game_front(id, cmd);
+		else if (op == "mics")
+			list_mics(id);
 		else if (op == "quit") {
 			obs_data_release(cmd);
 			break;

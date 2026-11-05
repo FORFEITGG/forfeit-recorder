@@ -50,6 +50,10 @@ A command may carry a numeric `id`; the event that answers it carries the same `
   `auto`, an encoder that fails to start (an old driver, say) hands over to the next one.
   Constant bitrate, a keyframe every `keyint` seconds, no B-frames.
 - `audio`: each source has its own track (2–6) and is also mixed into track 1. Opus audio.
+  - `db`: optional, the source's volume in dB (0, the default, is as captured), applied to its
+    own track and the mix alike.
+  - `mic`: an id from `mics`, or `default` (Windows' default microphone). One that is gone
+    (unplugged) records from the default microphone instead.
 - `ring`: Hybrid MP4 files of `seconds` each (a multiple of `keyint`) in `dir`. The helper never
   deletes them: the app does.
 - `game`: optional. The whole game as one Hybrid MP4 from the same encoders.
@@ -68,6 +72,11 @@ switched to. `"front": true` brings the picture back. Each recording starts in f
 
 `{"op": "mark", "name": "Triple kill"}` adds a chapter to the whole-game file. Answer: `marked`.
 
+### `mics`
+
+`{"op": "mics", "id": 1}` lists the microphones. Answer: `mics` with `mics`
+(`[{id, name}]`), `default` first.
+
 ### `stop`, `quit`
 
 `stop` ends the recording and closes the files (answer: `stopped`). `quit` also exits.
@@ -82,10 +91,11 @@ switched to. `"front": true` brings the picture back. Each recording starts in f
 | `game` | `start`: the wall-clock time of the whole-game file's first frame |
 | `hotkey` | `name` (`clip` or `mark`), `at` (wall-clock ms); the helper also plays a short tick |
 | `stats` | every 5 s while recording: `fps`, `frames`, `lagged`, `skipped`, `dropped`, `cpu` (% of the whole CPU), `memMB`, `source` (the window is being captured) |
+| `mics` | `mics`: `[{id, name}]`, `default` first |
 | `marked`, `stopped` | |
 | `error` | `code`, `message` (`output_stopped` also has `output` and `status`) |
 
-`video.method`, `video.cropToWindow`, `game_front` and `capture` were added within version 1:
+`video.method`, `video.cropToWindow`, `game_front`, `capture` and `mics` were added within version 1:
 all optional, so an app that never sends or reads them keeps working.
 
 Times in a file map to the wall clock as `start + t`: the file's timeline begins at its first

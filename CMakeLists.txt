@@ -12,6 +12,6 @@ target_compile_features(forfeit-recorder PRIVATE cxx_std_20)
 target_compile_options(forfeit-recorder PRIVATE /utf-8 /W3)
 target_compile_definitions(forfeit-recorder PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(forfeit-recorder PRIVATE "${OBS_SOURCE_DIR}/libobs" "${OBS_BUILD_DIR}/config")
-target_link_libraries(forfeit-recorder PRIVATE "${OBS_BUILD_DIR}/libobs/$<CONFIG>/obs.lib" psapi winmm)
+target_link_libraries(forfeit-recorder PRIVATE "${OBS_BUILD_DIR}/libobs/$<CONFIG>/obs.lib" psapi winmm ole32)
 set_target_properties(forfeit-recorder PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                   "${OBS_BUILD_DIR}/rundir/$<CONFIG>/bin/64bit")

@@ -14,9 +14,13 @@
 #include <util/windows/window-helpers.h>
 
 #include <windows.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
+#include <dxgi1_2.h>
 #include <objbase.h>
 #include <mmsystem.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -31,7 +35,7 @@
 #include <thread>
 #include <vector>
 
-#define RECORDER_VERSION "0.1.1"
+#define RECORDER_VERSION "0.1.2"
 #define PROTOCOL_VERSION 1
 
 namespace {
@@ -136,6 +140,183 @@ bool load_modules(const std::string &root)
 	return ok;
 }
 
+// ---------------------------------------------------------------- GPUs
+
+/** A GPU as DXGI lists it: `index` is its place in EnumAdapters1's order, libobs's `adapter`. */
+struct Gpu {
+	UINT index;
+	LUID luid;
+	std::string name;
+	uint64_t vram;
+};
+
+std::vector<Gpu> gpus;
+/** The GPU libobs renders and encodes on, chosen once at startup (libobs can't move). */
+const Gpu *gpu_in_use = nullptr;
+
+std::string utf8(const wchar_t *w)
+{
+	char *u = nullptr;
+	os_wcs_to_utf8_ptr(w, 0, &u);
+	std::string s(u ? u : "");
+	bfree(u);
+	return s;
+}
+
+bool same_luid(LUID a, LUID b)
+{
+	return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+std::string luid_text(LUID l)
+{
+	char text[17];
+	snprintf(text, sizeof(text), "%08lx%08lx", (unsigned long)l.HighPart, (unsigned long)l.LowPart);
+	return text;
+}
+
+bool parse_luid(const std::string &text, LUID &l)
+{
+	if (text.size() != 16 || text.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+		return false;
+	l.HighPart = (LONG)std::stoul(text.substr(0, 8), nullptr, 16);
+	l.LowPart = (DWORD)std::stoul(text.substr(8), nullptr, 16);
+	return true;
+}
+
+/** Every hardware GPU, in the order libobs counts them. */
+std::vector<Gpu> list_gpus()
+{
+	std::vector<Gpu> list;
+	IDXGIFactory1 *factory = nullptr;
+	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+		return list;
+	IDXGIAdapter1 *a = nullptr;
+	for (UINT i = 0; factory->EnumAdapters1(i, &a) == S_OK; i++) {
+		DXGI_ADAPTER_DESC1 d;
+		if (SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+			list.push_back({i, d.AdapterLuid, utf8(d.Description), d.DedicatedVideoMemory});
+		a->Release();
+	}
+	factory->Release();
+	return list;
+}
+
+const Gpu *gpu_by_luid(LUID luid)
+{
+	for (const Gpu &g : gpus)
+		if (same_luid(g.luid, luid))
+			return &g;
+	return nullptr;
+}
+
+/** The GPU with the most video memory: the graphics card, never the processor's own graphics.
+ * DXGI's first adapter is the processor's on many PCs with both on (Windows' power-saving
+ * choice), and recording there copied every frame across to it (a Radeon with a Ryzen's
+ * graphics, 11-05: the whole desktop stuttered in fullscreen). */
+const Gpu *strongest_gpu()
+{
+	const Gpu *best = nullptr;
+	for (const Gpu &g : gpus)
+		if (!best || g.vram > best->vram)
+			best = &g;
+	return best;
+}
+
+/** GPU time a process has used on one GPU (100 ns units), summed over its engines: what Task
+ * Manager's GPU column reads. 0 when Windows won't say. */
+uint64_t gpu_time(HANDLE process, LUID luid)
+{
+	D3DKMT_QUERYSTATISTICS q = {};
+	q.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+	q.AdapterLuid = luid;
+	if (D3DKMTQueryStatistics(&q) < 0)
+		return 0;
+	uint64_t total = 0;
+	for (ULONG node = 0; node < q.QueryResult.AdapterInformation.NodeCount; node++) {
+		D3DKMT_QUERYSTATISTICS p = {};
+		p.Type = D3DKMT_QUERYSTATISTICS_PROCESS_NODE;
+		p.AdapterLuid = luid;
+		p.hProcess = process;
+		p.QueryProcessNode.NodeId = node;
+		if (D3DKMTQueryStatistics(&p) >= 0)
+			total += (uint64_t)p.QueryResult.ProcessNodeInformation.RunningTime.QuadPart;
+	}
+	return total;
+}
+
+/** The GPU the game behind `hwnd` draws on (the one it has used most), and its exe's path. */
+const Gpu *game_gpu(HWND hwnd, std::string &exe)
+{
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hwnd, &pid);
+	HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	if (!process)
+		return nullptr;
+	wchar_t path[MAX_PATH];
+	DWORD len = MAX_PATH;
+	if (QueryFullProcessImageNameW(process, 0, path, &len))
+		exe = utf8(path);
+	const Gpu *best = nullptr;
+	uint64_t most = 0;
+	for (const Gpu &g : gpus) {
+		uint64_t t = gpu_time(process, g.luid);
+		blog(LOG_INFO, "[recorder] the game's GPU time on %s: %.1f s", g.name.c_str(), t / 1e7);
+		if (t > most) {
+			most = t;
+			best = &g;
+		}
+	}
+	CloseHandle(process);
+	return best;
+}
+
+/** The GPU a monitor is plugged into, or null. */
+const Gpu *monitor_gpu(HMONITOR monitor)
+{
+	const Gpu *found = nullptr;
+	IDXGIFactory1 *factory = nullptr;
+	if (!monitor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+		return nullptr;
+	IDXGIAdapter1 *a = nullptr;
+	for (UINT i = 0; !found && factory->EnumAdapters1(i, &a) == S_OK; i++) {
+		IDXGIOutput *o = nullptr;
+		for (UINT j = 0; !found && a->EnumOutputs(j, &o) == S_OK; j++) {
+			DXGI_OUTPUT_DESC d;
+			if (SUCCEEDED(o->GetDesc(&d)) && d.Monitor == monitor) {
+				DXGI_ADAPTER_DESC1 ad;
+				if (SUCCEEDED(a->GetDesc1(&ad)))
+					found = gpu_by_luid(ad.AdapterLuid);
+			}
+			o->Release();
+		}
+		a->Release();
+	}
+	factory->Release();
+	return found;
+}
+
+/** A desktop PC: no battery. Laptops always show the picture through the processor's graphics. */
+bool desktop_pc()
+{
+	SYSTEM_POWER_STATUS power;
+	return GetSystemPowerStatus(&power) && power.BatteryFlag == 128;
+}
+
+bool process_running(std::initializer_list<const wchar_t *> names)
+{
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snap == INVALID_HANDLE_VALUE)
+		return false;
+	PROCESSENTRY32W e = {sizeof(e)};
+	bool found = false;
+	for (BOOL more = Process32FirstW(snap, &e); more && !found; more = Process32NextW(snap, &e))
+		for (const wchar_t *name : names)
+			found = found || _wcsicmp(e.szExeFile, name) == 0;
+	CloseHandle(snap);
+	return found;
+}
+
 bool reset_video(uint32_t base_w, uint32_t base_h, uint32_t out_w, uint32_t out_h, uint32_t fps)
 {
 	obs_video_info ovi = {};
@@ -147,7 +328,7 @@ bool reset_video(uint32_t base_w, uint32_t base_h, uint32_t out_w, uint32_t out_
 	ovi.output_width = out_w;
 	ovi.output_height = out_h;
 	ovi.output_format = VIDEO_FORMAT_NV12;
-	ovi.adapter = 0;
+	ovi.adapter = gpu_in_use ? gpu_in_use->index : 0;
 	ovi.gpu_conversion = true;
 	ovi.colorspace = VIDEO_CS_709;
 	ovi.range = VIDEO_RANGE_PARTIAL;
@@ -297,6 +478,14 @@ struct Recording {
 	obs_source_t *video = nullptr;
 	obs_sceneitem_t *item = nullptr;
 	const char *capture = ""; // what records the picture, for `started`
+	// Game capture: today's capture, taken over when the game can't be hooked, and the seconds
+	// the game's window has been there without a hook.
+	obs_data_t *fallback = nullptr;
+	std::atomic<bool> hooked{false};
+	int unhooked_seconds = 0;
+	// The game in front (game_front): only monitor capture hides the picture behind it.
+	bool front = true;
+	bool monitor_capture = false;
 	// Monitor capture cropped to the game's window (Windows 10, windowed League).
 	bool crop_to_window = false;
 	std::string window;
@@ -489,8 +678,37 @@ void bind_hotkeys(Recording *r, obs_data_t *keys)
 	}
 }
 
+void on_hooked(void *param, calldata_t *)
+{
+	auto *r = static_cast<Recording *>(param);
+	r->hooked = true;
+	obs_data_t *data = event("capture");
+	obs_data_set_string(data, "method", "game");
+	emit(data);
+}
+
+void on_unhooked(void *param, calldata_t *)
+{
+	static_cast<Recording *>(param)->hooked = false;
+}
+
+void watch_hook(Recording *r, bool on)
+{
+	signal_handler_t *sh = obs_source_get_signal_handler(r->video);
+	if (on) {
+		signal_handler_connect(sh, "hooked", on_hooked, r);
+		signal_handler_connect(sh, "unhooked", on_unhooked, r);
+	} else {
+		signal_handler_disconnect(sh, "hooked", on_hooked, r);
+		signal_handler_disconnect(sh, "unhooked", on_unhooked, r);
+	}
+}
+
 void release(Recording *r)
 {
+	if (r->video && strcmp(r->capture, "game") == 0)
+		watch_hook(r, false);
+	obs_data_release(r->fallback);
 	for (obs_hotkey_id id : r->hotkeys)
 		if (id != OBS_INVALID_HOTKEY_ID)
 			obs_hotkey_unregister(id);
@@ -545,14 +763,46 @@ long long int_in(obs_data_t *data, const char *key, long long min, long long max
 	return v < min || v > max ? -1 : v;
 }
 
-/** The video source the app asked for: the game's window, a monitor, or OBS's colour (tests). */
+/** The video source the app asked for: the game itself (game capture), its window, a monitor,
+ * or OBS's colour (tests). */
 obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &why)
 {
 	std::string kind = obs_data_get_string(video, "source");
 	r->window = obs_data_get_string(video, "window");
+	r->crop_to_window = false;
+	r->monitor = nullptr;
+	r->monitor_capture = false;
 	obs_data_t *s = obs_data_create();
 	obs_source_t *source = nullptr;
-	if (kind == "window") {
+	if (kind == "game") {
+		// The frames straight from the game's own Present, on its own GPU, through OBS's signed
+		// hook: no compositor in the way (exclusive fullscreen too) and only the game recorded.
+		// OBS Studio (or Streamlabs) shares the hook's names: while one runs, theirs comes first.
+		obs_data_t *fallback = obs_data_get_obj(video, "fallback");
+		bool other = process_running({L"obs64.exe", L"obs32.exe", L"Streamlabs OBS.exe"});
+		if (r->window.empty()) {
+			why = "video.window is required";
+		} else if (!fallback || strcmp(obs_data_get_string(fallback, "source"), "game") == 0) {
+			why = "video.fallback (a window or monitor) is required with game capture";
+		} else if (other) {
+			blog(LOG_INFO, "[recorder] OBS Studio is running: no game capture");
+			source = make_video_source(fallback, r, why);
+		} else {
+			obs_data_set_string(s, "capture_mode", "window");
+			obs_data_set_string(s, "window", r->window.c_str());
+			obs_data_set_int(s, "priority", WINDOW_PRIORITY_EXE);
+			obs_data_set_bool(s, "capture_cursor", obs_data_get_bool(video, "cursor"));
+			obs_data_set_bool(s, "anti_cheat_hook", true);
+			obs_data_set_bool(s, "capture_overlays", false);
+			obs_data_set_bool(s, "allow_transparency", false);
+			obs_data_set_bool(s, "limit_framerate", false);
+			source = obs_source_create_private("game_capture", "game", s);
+			r->capture = "game";
+			r->fallback = fallback;
+			fallback = nullptr;
+		}
+		obs_data_release(fallback);
+	} else if (kind == "window") {
 		if (r->window.empty()) {
 			why = "video.window is required";
 		} else {
@@ -588,6 +838,7 @@ obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &wh
 			obs_data_set_bool(s, "capture_cursor", obs_data_get_bool(video, "cursor"));
 			source = obs_source_create_private("monitor_capture", "game", s);
 			r->capture = m == 1 ? "dxgi" : m == 2 ? "wgc" : "monitor";
+			r->monitor_capture = true;
 		}
 	} else if (kind == "test") {
 		obs_data_set_int(s, "color", 0xFF2D6B3A);
@@ -596,7 +847,7 @@ obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &wh
 		source = obs_source_create_private(obs_get_latest_input_type_id("color_source"), "game", s);
 		r->capture = "test";
 	} else {
-		why = "video.source must be window, monitor or test";
+		why = "video.source must be game, window, monitor or test";
 	}
 	obs_data_release(s);
 	return source;
@@ -709,6 +960,11 @@ void start_recording(long long id, obs_data_t *cmd)
 	obs_data_t *hotkeys = obs_data_get_obj(cmd, "hotkeys");
 	std::string why;
 	auto *r = new Recording();
+	// The GPU the game draws on, one it should leave for a stronger one, and the GPU its screen
+	// hangs off when that is another (a desktop's screen in the motherboard's port).
+	std::string game_exe;
+	const Gpu *drawn_on = nullptr, *wrong_gpu = nullptr, *screen_gpu = nullptr;
+	bool weaker = false;
 
 	do {
 		if (!video || !ring) {
@@ -733,6 +989,25 @@ void start_recording(long long id, obs_data_t *cmd)
 			why = "ring.dir cannot be created";
 			break;
 		}
+		HWND hwnd = strcmp(obs_data_get_string(video, "source"), "test") == 0
+				    ? nullptr
+				    : find_window(obs_data_get_string(video, "window"));
+		drawn_on = hwnd ? game_gpu(hwnd, game_exe) : nullptr;
+		if (drawn_on) {
+			const Gpu *best = strongest_gpu();
+			weaker = best != drawn_on && best->vram >= 2 * drawn_on->vram &&
+				 best->vram - drawn_on->vram >= (2ull << 30);
+			const Gpu *screen = monitor_gpu(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+			if (screen && screen != drawn_on && desktop_pc())
+				screen_gpu = screen;
+		}
+		// Recording on another GPU than the game's copies every frame across: the app starts
+		// us again on the game's (--adapter) and asks once more.
+		if (drawn_on && gpu_in_use && drawn_on != gpu_in_use) {
+			wrong_gpu = drawn_on;
+			why = "the game draws on " + drawn_on->name + ", not on " + gpu_in_use->name;
+			break;
+		}
 		if (!reset_video((uint32_t)w, (uint32_t)h, (uint32_t)ow, (uint32_t)oh, (uint32_t)fps)) {
 			why = "video could not start on this GPU";
 			break;
@@ -741,6 +1016,8 @@ void start_recording(long long id, obs_data_t *cmd)
 		r->video = make_video_source(video, r, why);
 		if (!r->video)
 			break;
+		if (strcmp(r->capture, "game") == 0)
+			watch_hook(r, true);
 		r->scene = obs_scene_create_private("scene");
 		r->item = obs_scene_add(r->scene, r->video);
 		vec2 bounds{(float)w, (float)h};
@@ -872,7 +1149,15 @@ void start_recording(long long id, obs_data_t *cmd)
 
 	if (!why.empty()) {
 		release(r);
-		error(id, "start_failed", why);
+		if (!wrong_gpu) {
+			error(id, "start_failed", why);
+			return;
+		}
+		obs_data_t *data = event("error", id);
+		obs_data_set_string(data, "code", "adapter");
+		obs_data_set_string(data, "message", why.c_str());
+		obs_data_set_string(data, "luid", luid_text(wrong_gpu->luid).c_str());
+		emit(data);
 		return;
 	}
 	update_crop(r);
@@ -884,17 +1169,78 @@ void start_recording(long long id, obs_data_t *cmd)
 	obs_data_t *ok = event("started", id);
 	obs_data_set_string(ok, "encoder", obs_encoder_get_id(r->venc));
 	obs_data_set_string(ok, "capture", r->capture);
+	if (gpu_in_use)
+		obs_data_set_string(ok, "gpu", gpu_in_use->name.c_str());
+	if (drawn_on) {
+		obs_data_t *g = obs_data_create();
+		obs_data_set_string(g, "name", drawn_on->name.c_str());
+		obs_data_set_string(g, "exe", game_exe.c_str());
+		obs_data_set_bool(g, "weaker", weaker);
+		obs_data_set_obj(ok, "gameGpu", g);
+		obs_data_release(g);
+	}
+	if (screen_gpu)
+		obs_data_set_string(ok, "screenGpu", screen_gpu->name.c_str());
 	emit(ok);
 }
 
 /** The game in front or not. Behind it, the picture is black (audio goes on), so monitor
- * capture never records what the player alt-tabbed to. */
+ * capture never records what the player alt-tabbed to; the game's own picture needs no hiding. */
 void game_front(long long id, obs_data_t *cmd)
 {
-	if (!obs_data_has_user_value(cmd, "front"))
+	if (!obs_data_has_user_value(cmd, "front")) {
 		error(id, "bad_command", "game_front needs front");
-	else if (rec)
-		obs_sceneitem_set_visible(rec->item, obs_data_get_bool(cmd, "front"));
+		return;
+	}
+	std::lock_guard lock(rec_mutex);
+	if (!rec)
+		return;
+	rec->front = obs_data_get_bool(cmd, "front");
+	if (rec->monitor_capture)
+		obs_sceneitem_set_visible(rec->item, rec->front);
+}
+
+/** Game capture that never hooked: today's capture takes over the same scene, mid-recording. */
+void use_fallback(Recording *r, const char *reason)
+{
+	obs_data_t *fallback = r->fallback;
+	r->fallback = nullptr;
+	std::string why;
+	obs_source_t *source = make_video_source(fallback, r, why);
+	obs_data_release(fallback);
+	if (!source) {
+		blog(LOG_WARNING, "[recorder] no fallback capture: %s", why.c_str());
+		return;
+	}
+	watch_hook(r, false);
+	obs_sceneitem_t *item = obs_scene_add(r->scene, source);
+	vec2 bounds;
+	obs_sceneitem_get_bounds(r->item, &bounds);
+	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
+	obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
+	obs_sceneitem_set_bounds(item, &bounds);
+	obs_sceneitem_set_visible(item, !r->monitor_capture || r->front);
+	obs_sceneitem_remove(r->item);
+	obs_source_release(r->video);
+	r->video = source;
+	r->item = item;
+	update_crop(r);
+	blog(LOG_INFO, "[recorder] game capture %s: %s instead", reason, r->capture);
+	obs_data_t *data = event("capture");
+	obs_data_set_string(data, "method", r->capture);
+	obs_data_set_string(data, "reason", reason);
+	emit(data);
+}
+
+/** Once a second: game capture gets this long to hook the game's window once it is there. */
+const int HOOK_SECONDS = 15;
+void check_hook(Recording *r)
+{
+	if (!r->fallback || r->hooked)
+		return;
+	r->unhooked_seconds = find_window(r->window) ? r->unhooked_seconds + 1 : 0;
+	if (r->unhooked_seconds >= HOOK_SECONDS)
+		use_fallback(r, "did not hook");
 }
 
 void add_mark(long long id, obs_data_t *cmd)
@@ -923,10 +1269,14 @@ void stats_loop(std::atomic<bool> &running)
 	int tick = 0;
 	while (running) {
 		os_sleep_ms(250);
-		if (++tick % 4 == 0) { // the game's window may move or resize: re-crop once a second
+		// Once a second: the game's window may move or resize (re-crop), game capture may not
+		// have hooked it.
+		if (++tick % 4 == 0) {
 			std::lock_guard lock(rec_mutex);
-			if (rec)
+			if (rec) {
 				update_crop(rec);
+				check_hook(rec);
+			}
 		}
 		if (tick % 20)
 			continue;
@@ -954,7 +1304,9 @@ void stats_loop(std::atomic<bool> &running)
 		obs_data_set_int(data, "dropped", rec->ring ? obs_output_get_frames_dropped(rec->ring) : 0);
 		obs_data_set_double(data, "cpu", cpu_pct);
 		obs_data_set_int(data, "memMB", (long long)(mem.PrivateUsage >> 20));
-		obs_data_set_bool(data, "source", obs_source_get_width(rec->video) > 0);
+		// Game capture still waiting for its hook isn't a missing picture yet: the fallback comes.
+		obs_data_set_bool(data, "source",
+				  obs_source_get_width(rec->video) > 0 || (rec->fallback && !rec->hooked));
 		emit(data);
 		last_lagged = lagged;
 		last_total = total;
@@ -964,7 +1316,7 @@ void stats_loop(std::atomic<bool> &running)
 
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
 	// libobs finds its data and helpers relative to the working directory.
 	// Physical pixels everywhere, like OBS: window and monitor rects match what is captured.
@@ -974,6 +1326,20 @@ int main()
 	root += "/../..";
 	debug_log = GetEnvironmentVariableA("FORFEIT_RECORDER_DEBUG", nullptr, 0) > 0;
 	base_set_log_handler(log_handler, nullptr);
+
+	// The GPU: the one the app names (--adapter <LUID>, the game's), else the graphics card.
+	gpus = list_gpus();
+	for (const Gpu &g : gpus)
+		blog(LOG_INFO, "[recorder] GPU %u: %s, %llu MB (%s)", g.index, g.name.c_str(),
+		     (unsigned long long)(g.vram >> 20), luid_text(g.luid).c_str());
+	LUID asked;
+	for (int i = 1; i + 1 < argc; i++)
+		if (strcmp(argv[i], "--adapter") == 0 && parse_luid(argv[i + 1], asked))
+			gpu_in_use = gpu_by_luid(asked);
+	if (!gpu_in_use)
+		gpu_in_use = strongest_gpu();
+	if (gpu_in_use)
+		blog(LOG_INFO, "[recorder] recording on %s", gpu_in_use->name.c_str());
 
 	if (!obs_startup("en-US", nullptr, nullptr)) {
 		error(0, "startup", "libobs could not start");
@@ -996,6 +1362,10 @@ int main()
 	obs_data_set_string(ready, "obs", obs_get_version_string());
 	obs_data_set_int(ready, "protocol", PROTOCOL_VERSION);
 	obs_data_set_bool(ready, "modules", all_modules);
+	if (gpu_in_use) {
+		obs_data_set_string(ready, "gpu", gpu_in_use->name.c_str());
+		obs_data_set_string(ready, "gpuLuid", luid_text(gpu_in_use->luid).c_str());
+	}
 	obs_data_array_t *encoders = obs_data_array_create();
 	for (const auto &e : ENCODERS)
 		if (registered(e.id)) {

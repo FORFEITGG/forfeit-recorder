@@ -4,8 +4,9 @@ The recorder of the FORFEIT app for Windows: a small program that records League
 with **libobs, the engine of [OBS Studio](https://obsproject.com)**, without OBS's interface.
 The FORFEIT app starts it during a game and drives it over stdin/stdout ([PROTOCOL.md](PROTOCOL.md)).
 
-It captures the game's window (Windows Graphics Capture) or the monitor the game is on
-(Desktop Duplication or Windows Graphics Capture, optionally cropped to the game's window),
+It captures the game itself (game capture, falling back on its own when that can't hook), the
+game's window (Windows Graphics Capture) or the monitor the game is on (Desktop Duplication or
+Windows Graphics Capture, optionally cropped to the game's window), on the GPU the game draws on,
 encodes on the GPU (NVIDIA NVENC, AMD AMF, Intel QSV; x264 when none works, falling through to
 the next when one fails to start), and writes Hybrid MP4 files: short ones the app cuts clips
 from, and optionally the whole game. It never connects to the internet.
@@ -39,5 +40,13 @@ first and writes the commit it was built from to `SOURCE.txt`.
 
 ## Game capture
 
-Not built in. It needs a signed hook; when it is added, its kernel objects and its
-ProgramData folder will carry this project's own names, so it never meets OBS Studio's.
+The hook that game capture loads into the game is OBS Project's own signed build, unchanged:
+`build.ps1` takes `graphics-hook`, `inject-helper` and `get-graphics-offsets` (32 and 64 bit)
+from OBS Studio 33.0.1's official Windows release (checked by SHA-256 and by their signature)
+instead of the ones built here, because anti-cheat software lets only signed code into a game.
+The Vulkan layer stays out, so win-capture never copies the hook to ProgramData or touches the
+Vulkan registry: it loads from this folder, and OBS Studio's own files are left alone.
+
+The hook's kernel objects carry OBS's names, so the helper uses game capture only while OBS
+Studio (or Streamlabs) isn't running, and falls back to the capture the app gave it when the
+game hasn't been hooked within 15 seconds of its window appearing.

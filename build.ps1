@@ -43,9 +43,35 @@ if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item $dist -ItemType Directory | Out-Null
 Copy-Item "$rundir/*" $dist -Recurse -Exclude *.pdb
 Get-ChildItem $dist -Recurse -Filter *.pdb | Remove-Item
-# No game capture until the hook is signed and renamed (see README): its files stay out.
-Get-ChildItem "$dist/core/win-capture/data" -Include graphics-hook*, inject-helper*, get-graphics-offsets*, obs-vulkan* -Recurse |
+# Game capture's hook: OBS Project's own signed files from the official 33.0.1 release (anti-cheat
+# lets a signed hook into the game; one built here would be unsigned). Without the Vulkan layer's
+# json, win-capture never copies them to ProgramData nor touches the Vulkan registry: the hook
+# loads from this folder and OBS Studio's own files are left alone.
+$hookFiles = "graphics-hook32.dll", "graphics-hook64.dll", "inject-helper32.exe", "inject-helper64.exe",
+  "get-graphics-offsets32.exe", "get-graphics-offsets64.exe"
+$obsZip = "build/obs-release/OBS-Studio-33.0.1-Windows-x64.zip"
+$obsZipSha = "0D9436451C2D772B33428E3FDAE9776F071895C335DE17283176306FB72651D3"
+if (-not (Test-Path $obsZip) -or (Get-FileHash $obsZip -Algorithm SHA256).Hash -ne $obsZipSha) {
+  New-Item (Split-Path $obsZip) -ItemType Directory -Force | Out-Null
+  Invoke-WebRequest "https://github.com/obsproject/obs-studio/releases/download/33.0.1/OBS-Studio-33.0.1-Windows-x64.zip" -OutFile $obsZip
+  if ((Get-FileHash $obsZip -Algorithm SHA256).Hash -ne $obsZipSha) { throw "$obsZip is not OBS 33.0.1's release" }
+}
+$winCapture = (Resolve-Path "$dist/core/win-capture/data").Path
+Get-ChildItem $winCapture -Include graphics-hook*, inject-helper*, get-graphics-offsets*, obs-vulkan* -Recurse |
   Remove-Item
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $obsZip).Path)
+try {
+  foreach ($name in $hookFiles) {
+    $entry = $zip.GetEntry("core/win-capture/data/$name")
+    if (-not $entry) { throw "$name is missing from $obsZip" }
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $winCapture $name), $true)
+    $sig = Get-AuthenticodeSignature (Join-Path $winCapture $name)
+    if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch '^CN="OBS Project, LLC"') {
+      throw "$name is not signed by OBS Project ($($sig.Status))"
+    }
+  }
+} finally { $zip.Dispose() }
 Copy-Item "$($deps.FullName)/bin/*.dll", "$($deps.FullName)/bin/ffmpeg.exe" $bin
 
 # The Visual C++ runtime next to the exe, so a PC without the redistributable runs it too.
@@ -66,6 +92,9 @@ FORFEIT recorder: third-party software
 OBS Studio 33.0.1 (libobs and its plugins)
   GPL-2.0-or-later, see COPYING. Source: https://github.com/obsproject/obs-studio/tree/33.0.1
   This build changes it with the patches in this project's patches/ folder.
+  Game capture's hook (core/win-capture/data: graphics-hook, inject-helper and
+  get-graphics-offsets, 32 and 64 bit) is OBS Project's own signed build, unchanged, from
+  https://github.com/obsproject/obs-studio/releases/tag/33.0.1 (same source and licence).
 
 FFmpeg (the avcodec, avformat, avutil, avfilter, avdevice, swresample, swscale DLLs, ffmpeg.exe)
   Built by obs-deps $depsTag with --enable-gpl --enable-version3: GPL-3.0-or-later, see

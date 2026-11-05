@@ -36,9 +36,18 @@ A command may carry a numeric `id`; the event that answers it carries the same `
 }
 ```
 
-- `video.source`: `window` (Windows Graphics Capture of one window, `title:class:exe`, matched by
+- `video.source`: `game` (game capture: the frames from the game's own Present through OBS's
+  signed hook), `window` (Windows Graphics Capture of one window, `title:class:exe`, matched by
   title, else by executable), `monitor` or `test` (a plain colour, for tests that must not
   capture anything).
+- Game capture (`"source": "game"`) needs `video.window` and `video.fallback`: a `window` or
+  `monitor` video object (its own `source`, `window`, `method`…). The fallback records instead
+  while OBS Studio or Streamlabs runs (they share the hook), or once the game's window has been
+  there 15 s without a hook; the switch keeps the same files going and sends `capture`.
+- The helper records on the GPU it started on: the one named by `--adapter <LUID>` (16 hex
+  digits, as `ready`'s `gpuLuid` and `error` `adapter`'s `luid` give it), else the GPU with the
+  most video memory. When the game named in `video.window` draws on another GPU, `start` answers
+  `error` with `code` `adapter` and that GPU's `luid`: start the helper again with it.
 - Monitor capture (`"source": "monitor"`), all optional:
   - `video.monitor`: OBS's id of the monitor. Empty or missing: the monitor that holds the
     window named in `video.window` (exclusive fullscreen too), else the primary monitor.
@@ -64,9 +73,10 @@ Answer: `started` with `encoder` (the OBS encoder id) and `capture`, or `error`.
 
 ### `game_front`
 
-`{"op": "game_front", "front": false}` while another window is in front of the game: the
-picture goes black and the audio keeps going, so monitor capture never records what the player
-switched to. `"front": true` brings the picture back. Each recording starts in front. No answer.
+`{"op": "game_front", "front": false}` while another window is in front of the game: with
+monitor capture the picture goes black and the audio keeps going, so it never records what the
+player switched to. `"front": true` brings the picture back. Other captures record only the game
+and ignore it. Each recording starts in front. No answer.
 
 ### `mark`
 
@@ -85,8 +95,9 @@ switched to. `"front": true` brings the picture back. Each recording starts in f
 
 | Event | Fields |
 |---|---|
-| `ready` | `version`, `obs`, `protocol`, `encoders` (`[{name}]`), `modules` (all loaded) |
-| `started` | `encoder`, `capture`: `wgc` (window capture, or monitor capture with `wgc`), `dxgi`, `monitor` (monitor capture, method `auto`) or `test` |
+| `ready` | `version`, `obs`, `protocol`, `encoders` (`[{name}]`), `modules` (all loaded), `gpu` and `gpuLuid` (the GPU it records on) |
+| `started` | `encoder`, `capture`: `game` (game capture, waiting for its hook until `capture` says otherwise), `wgc` (window capture, or monitor capture with `wgc`), `dxgi`, `monitor` (monitor capture, method `auto`) or `test`; `gpu`; `gameGpu` (`name`, `exe`, `weaker`: a GPU with far more video memory sits idle) when the game's GPU is known; `screenGpu` when the game's screen is plugged into another GPU than it draws on (desktops only) |
+| `capture` | `method`: `game` once the hook is in, or the fallback's capture with `reason` |
 | `segment` | `file`, `start`: a new ring file began; `start` is the wall-clock time (ms since 1970) of its first frame |
 | `game` | `start`: the wall-clock time of the whole-game file's first frame |
 | `hotkey` | `name` (`clip` or `mark`), `at` (wall-clock ms); the helper also plays a short tick |
@@ -95,7 +106,8 @@ switched to. `"front": true` brings the picture back. Each recording starts in f
 | `marked`, `stopped` | |
 | `error` | `code`, `message` (`output_stopped` also has `output` and `status`) |
 
-`video.method`, `video.cropToWindow`, `game_front`, `capture` and `mics` were added within version 1:
+`video.method`, `video.cropToWindow`, `game_front`, `capture`, `mics`, game capture, `--adapter`
+and the GPU fields were added within version 1:
 all optional, so an app that never sends or reads them keeps working.
 
 Times in a file map to the wall clock as `start + t`: the file's timeline begins at its first

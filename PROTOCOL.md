@@ -20,7 +20,7 @@ A command may carry a numeric `id`; the event that answers it carries the same `
     "window": "League of Legends (TM) Client:RiotWindowClass:League of Legends.exe",
     "cursor": true,
     "width": 1920, "height": 1080, "outWidth": 1920, "outHeight": 1080, "fps": 60,
-    "encoder": "auto", "kbps": 12000, "keyint": 2
+    "encoder": "auto", "codec": "h264", "kbps": 12000, "keyint": 2
   },
   "audio": [
     { "track": 2, "app": "League of Legends.exe" },
@@ -58,6 +58,9 @@ A command may carry a numeric `id`; the event that answers it carries the same `
 - `video.encoder`: `auto` (NVENC, then AMF, then QSV, then x264) or one of those names. With
   `auto`, an encoder that fails to start (an old driver, say) hands over to the next one.
   Constant bitrate, a keyframe every `keyint` seconds, no B-frames.
+- `video.codec`: `h264` (the default), `hevc` or `av1`, tried on the encoders in the same
+  order. When none of them can record it (AV1 on an older GPU, or x264, which is H.264 only),
+  the recording is H.264 instead of failing; `started.codec` says which.
 - `audio`: each source has its own track (2–6) and is also mixed into track 1. Opus audio.
   - `db`: optional, the source's volume in dB (0, the default, is as captured), applied to its
     own track and the mix alike.
@@ -71,7 +74,7 @@ A command may carry a numeric `id`; the event that answers it carries the same `
 - `hotkeys`: optional, in OBS's hotkey format. They work while another window has focus and do
   not take the key from it.
 
-Answer: `started` with `encoder` (the OBS encoder id) and `capture`, or `error`.
+Answer: `started` with `encoder` (the OBS encoder id), `codec` and `capture`, or `error`.
 
 ### `game_front`
 
@@ -97,8 +100,8 @@ and ignore it. Each recording starts in front. No answer.
 
 | Event | Fields |
 |---|---|
-| `ready` | `version`, `obs`, `protocol`, `encoders` (`[{name}]`), `modules` (all loaded), `gpu` and `gpuLuid` (the GPU it records on) |
-| `started` | `encoder`, `capture`: `game` (game capture, waiting for its hook until `capture` says otherwise), `wgc` (window capture, or monitor capture with `wgc`), `dxgi`, `monitor` (monitor capture, method `auto`) or `test`; `gpu`; `gameGpu` (`name`, `exe`, `weaker`: a GPU with far more video memory sits idle) when the game's GPU is known; `screenGpu` when the game's screen is plugged into another GPU than it draws on (desktops only) |
+| `ready` | `version`, `obs`, `protocol`, `encoders` (`[{name, codecs}]`, `codecs` such as `["h264", "hevc"]`: the codecs that encoder is registered for), `modules` (all loaded), `gpu` and `gpuLuid` (the GPU it records on) |
+| `started` | `encoder`, `codec` (`h264`, `hevc` or `av1`: what really records), `capture`: `game` (game capture, waiting for its hook until `capture` says otherwise), `wgc` (window capture, or monitor capture with `wgc`), `dxgi`, `monitor` (monitor capture, method `auto`) or `test`; `gpu`; `gameGpu` (`name`, `exe`, `weaker`: a GPU with far more video memory sits idle) when the game's GPU is known; `screenGpu` when the game's screen is plugged into another GPU than it draws on (desktops only) |
 | `capture` | `method`: `game` once the hook is in, or the fallback's capture with `reason` |
 | `segment` | `file`, `start`: a new ring file began; `start` is the wall-clock time (ms since 1970) of its first frame |
 | `game` | `start`: the wall-clock time of the whole-game file's first frame |
@@ -108,8 +111,9 @@ and ignore it. Each recording starts in front. No answer.
 | `marked`, `stopped` | |
 | `error` | `code`, `message` (`output_stopped` also has `output` and `status`) |
 
-`video.method`, `video.cropToWindow`, `game_front`, `capture`, `mics`, game capture, `--adapter`
-and the GPU fields were added within version 1:
+`video.method`, `video.cropToWindow`, `game_front`, `capture`, `mics`, game capture, `--adapter`,
+the GPU fields, `video.codec`, `ready.encoders[].codecs` and `started.codec` were added within
+version 1:
 all optional, so an app that never sends or reads them keeps working.
 
 Times in a file map to the wall clock as `start + t`: the file's timeline begins at its first

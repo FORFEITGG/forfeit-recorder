@@ -36,7 +36,7 @@
 #include <thread>
 #include <vector>
 
-#define RECORDER_VERSION "0.1.3"
+#define RECORDER_VERSION "0.1.4"
 #define PROTOCOL_VERSION 1
 
 namespace {
@@ -45,12 +45,17 @@ namespace {
 
 std::mutex out_mutex;
 
-/** Writes one event line to stdout and releases the data. */
-void emit(obs_data_t *data)
+/** Writes one event line to stdout and releases the data. `raw` is one more member written
+ * verbatim (`"key":value`), for what obs_data cannot hold, such as an array of strings; only
+ * fixed text of ours goes there, never input. */
+void emit(obs_data_t *data, const std::string &raw = "")
 {
 	std::lock_guard lock(out_mutex);
 	obs_data_set_int(data, "v", PROTOCOL_VERSION);
-	fputs(obs_data_get_json(data), stdout);
+	std::string line = obs_data_get_json(data); // compact, one line, ends with '}'
+	if (!raw.empty())
+		line.insert(line.size() - 1, "," + raw);
+	fputs(line.c_str(), stdout);
 	fputc('\n', stdout);
 	fflush(stdout);
 	obs_data_release(data);
@@ -416,20 +421,25 @@ HMONITOR monitor_by_id(const std::string &id)
 
 // ---------------------------------------------------------------- encoders
 
-// GPU first; x264 only when no GPU encoder works on this PC.
+// GPU first; x264 only when no GPU encoder works on this PC. One OBS id per codec, in the
+// order of CODECS; nullptr where the family has no encoder for it.
+const char *const CODECS[] = {"h264", "hevc", "av1"};
+constexpr size_t CODEC_COUNT = sizeof(CODECS) / sizeof(CODECS[0]);
 struct EncoderFamily {
 	const char *name;
-	const char *id;
+	const char *ids[CODEC_COUNT];
 };
 const EncoderFamily ENCODERS[] = {
-	{"nvenc", "obs_nvenc_h264_tex"},
-	{"amf", "h264_texture_amf"},
-	{"qsv", "obs_qsv11_v2"},
-	{"x264", "obs_x264"},
+	{"nvenc", {"obs_nvenc_h264_tex", "obs_nvenc_hevc_tex", "obs_nvenc_av1_tex"}},
+	{"amf", {"h264_texture_amf", "h265_texture_amf", "av1_texture_amf"}},
+	{"qsv", {"obs_qsv11_v2", "obs_qsv11_hevc", "obs_qsv11_av1"}},
+	{"x264", {"obs_x264", nullptr, nullptr}},
 };
 
 bool registered(const char *id)
 {
+	if (!id)
+		return false;
 	const char *type;
 	for (size_t i = 0; obs_enum_encoder_types(i, &type); i++)
 		if (strcmp(type, id) == 0)
@@ -439,13 +449,14 @@ bool registered(const char *id)
 
 /** Constant bitrate, a keyframe every `keyint` seconds and no B-frames: every frame's time in
  * the file is its capture time, and clips cut on any keyframe. */
-obs_data_t *encoder_settings(const char *family, int kbps, int keyint)
+obs_data_t *encoder_settings(const char *family, size_t codec, int kbps, int keyint)
 {
 	obs_data_t *s = obs_data_create();
 	obs_data_set_string(s, "rate_control", "CBR");
 	obs_data_set_int(s, "bitrate", kbps);
 	obs_data_set_int(s, "keyint_sec", keyint);
-	obs_data_set_string(s, "profile", "high");
+	if (codec == 0) // "high" is an H.264 profile only; HEVC and AV1 keep their encoder's default
+		obs_data_set_string(s, "profile", "high");
 	if (strcmp(family, "nvenc") == 0) {
 		// Lean on the GPU (11-04, RTX 3090 Ti, 1080p60 at 12 Mbps): adaptive quantization ran on
 		// the CUDA cores (3D 11.9 % -> 0.6 %, beside the game), and p4 single pass with no
@@ -1058,6 +1069,7 @@ void start_recording(long long id, obs_data_t *cmd)
 	std::string game_exe;
 	const Gpu *drawn_on = nullptr, *wrong_gpu = nullptr, *screen_gpu = nullptr;
 	bool weaker = false;
+	size_t codec = 0; // index in CODECS: asked for, then what really records
 
 	do {
 		if (!video || !ring) {
@@ -1076,6 +1088,15 @@ void start_recording(long long id, obs_data_t *cmd)
 		if (w < 0 || h < 0 || ow < 0 || oh < 0 || fps < 0 || kbps < 0 || keyint < 0 || segment < 0 ||
 		    segment % keyint != 0) {
 			why = "a number is out of range (segment must be a multiple of keyint)";
+			break;
+		}
+		const char *codec_name = obs_data_get_string(video, "codec");
+		codec = *codec_name ? CODEC_COUNT : 0;
+		for (size_t c = 0; c < CODEC_COUNT && codec == CODEC_COUNT; c++)
+			if (strcmp(codec_name, CODECS[c]) == 0)
+				codec = c;
+		if (codec == CODEC_COUNT) {
+			why = "video.codec must be h264, hevc or av1";
 			break;
 		}
 		if (dir.empty() || os_mkdirs(dir.c_str()) == MKDIR_ERROR) {
@@ -1191,35 +1212,40 @@ void start_recording(long long id, obs_data_t *cmd)
 		}
 
 		// The first encoder the ring starts with. With "auto", one that is registered but fails
-		// to open (NVENC on an old driver, say) hands over to the next in the table.
+		// to open (NVENC on an old driver, say) hands over to the next in the table. A codec no
+		// family here can record (AV1 on an older GPU) records H.264 instead of failing.
 		const char *wanted = obs_data_get_string(video, "encoder");
 		bool any = !*wanted || strcmp(wanted, "auto") == 0;
 		bool started = false;
 		why = "no encoder available";
-		for (const auto &e : ENCODERS) {
-			if ((!any && strcmp(wanted, e.name) != 0) || !registered(e.id))
-				continue;
-			obs_data_t *vs = encoder_settings(e.name, (int)kbps, (int)keyint);
-			obs_encoder_t *venc = obs_video_encoder_create(e.id, "video", vs, nullptr);
-			obs_data_release(vs);
-			if (!venc) {
-				why = std::string("the ") + e.name + " encoder could not be created";
+		for (size_t c : {codec, size_t(0)}) {
+			for (const auto &e : ENCODERS) {
+				if (started || (!any && strcmp(wanted, e.name) != 0) || !registered(e.ids[c]))
+					continue;
+				obs_data_t *vs = encoder_settings(e.name, c, (int)kbps, (int)keyint);
+				obs_encoder_t *venc = obs_video_encoder_create(e.ids[c], "video", vs, nullptr);
+				obs_data_release(vs);
+				if (!venc) {
+					why = std::string("the ") + e.name + " " + CODECS[c] + " encoder could not be created";
+					blog(LOG_WARNING, "[recorder] %s", why.c_str());
+					continue;
+				}
+				obs_encoder_set_video(venc, obs_get_video());
+				obs_output_set_video_encoder(r->ring, venc);
+				if (r->game)
+					obs_output_set_video_encoder(r->game, venc);
+				obs_encoder_release(r->venc); // the one that failed before, now held by nothing
+				r->venc = venc;
+				if (obs_output_start(r->ring)) {
+					started = true;
+					codec = c;
+					break;
+				}
+				const char *last = obs_output_get_last_error(r->ring);
+				why = std::string("the ring could not start with ") + e.name + " " + CODECS[c] + ": " +
+				      (last ? last : "");
 				blog(LOG_WARNING, "[recorder] %s", why.c_str());
-				continue;
 			}
-			obs_encoder_set_video(venc, obs_get_video());
-			obs_output_set_video_encoder(r->ring, venc);
-			if (r->game)
-				obs_output_set_video_encoder(r->game, venc);
-			obs_encoder_release(r->venc); // the one that failed before, now held by nothing
-			r->venc = venc;
-			if (obs_output_start(r->ring)) {
-				started = true;
-				break;
-			}
-			const char *last = obs_output_get_last_error(r->ring);
-			why = std::string("the ring could not start with ") + e.name + ": " + (last ? last : "");
-			blog(LOG_WARNING, "[recorder] %s", why.c_str());
 		}
 		if (!started)
 			break;
@@ -1261,6 +1287,7 @@ void start_recording(long long id, obs_data_t *cmd)
 	recording = true;
 	obs_data_t *ok = event("started", id);
 	obs_data_set_string(ok, "encoder", obs_encoder_get_id(r->venc));
+	obs_data_set_string(ok, "codec", CODECS[codec]);
 	obs_data_set_string(ok, "capture", r->capture);
 	if (gpu_in_use)
 		obs_data_set_string(ok, "gpu", gpu_in_use->name.c_str());
@@ -1459,17 +1486,19 @@ int main(int argc, char **argv)
 		obs_data_set_string(ready, "gpu", gpu_in_use->name.c_str());
 		obs_data_set_string(ready, "gpuLuid", luid_text(gpu_in_use->luid).c_str());
 	}
-	obs_data_array_t *encoders = obs_data_array_create();
-	for (const auto &e : ENCODERS)
-		if (registered(e.id)) {
-			obs_data_t *item = obs_data_create();
-			obs_data_set_string(item, "name", e.name);
-			obs_data_array_push_back(encoders, item);
-			obs_data_release(item);
-		}
-	obs_data_set_array(ready, "encoders", encoders);
-	obs_data_array_release(encoders);
-	emit(ready);
+	// [{"name":"nvenc","codecs":["h264","hevc"]}, ...], by hand: obs_data holds no array of
+	// strings. Only our fixed names go in, so nothing needs escaping.
+	std::string encoders;
+	for (const auto &e : ENCODERS) {
+		std::string codecs;
+		for (size_t c = 0; c < CODEC_COUNT; c++)
+			if (registered(e.ids[c]))
+				codecs += std::string(codecs.empty() ? "" : ",") + "\"" + CODECS[c] + "\"";
+		if (!codecs.empty())
+			encoders += std::string(encoders.empty() ? "" : ",") + "{\"name\":\"" + e.name +
+				    "\",\"codecs\":[" + codecs + "]}";
+	}
+	emit(ready, "\"encoders\":[" + encoders + "]");
 
 	std::atomic<bool> running{true};
 	std::thread stats(stats_loop, std::ref(running));

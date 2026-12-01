@@ -19,6 +19,7 @@
 #include <dxgi1_2.h>
 #include <objbase.h>
 #include <mmsystem.h>
+#include <mmdeviceapi.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 
@@ -35,7 +36,7 @@
 #include <thread>
 #include <vector>
 
-#define RECORDER_VERSION "0.1.2"
+#define RECORDER_VERSION "0.1.3"
 #define PROTOCOL_VERSION 1
 
 namespace {
@@ -869,6 +870,93 @@ std::vector<std::pair<std::string, std::string>> mic_list()
 	return mics;
 }
 
+/**
+ * How much a capture device looks like a microphone: 0 for one that records what the speakers
+ * play (Stereo Mix, "What U Hear": its form factor is unknown), 2 for a microphone, headset or
+ * handset, 1 for the rest (line in, virtual cables).
+ */
+int mic_rank(IMMDevice *device)
+{
+	// PKEY_AudioEndpoint_FormFactor, here so no GUID library is needed.
+	const PROPERTYKEY form_factor = {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 0};
+	IPropertyStore *store = nullptr;
+	if (FAILED(device->OpenPropertyStore(STGM_READ, &store)))
+		return 1;
+	PROPVARIANT value;
+	PropVariantInit(&value);
+	int rank = 1;
+	if (SUCCEEDED(store->GetValue(form_factor, &value)) && value.vt == VT_UI4) {
+		if (value.ulVal == UnknownFormFactor)
+			rank = 0;
+		else if (value.ulVal == Microphone || value.ulVal == Headset || value.ulVal == Handset)
+			rank = 2;
+	}
+	PropVariantClear(&value);
+	store->Release();
+	return rank;
+}
+
+std::string device_id(IMMDevice *device)
+{
+	LPWSTR id = nullptr;
+	if (FAILED(device->GetId(&id)))
+		return "";
+	int size = WideCharToMultiByte(CP_UTF8, 0, id, -1, nullptr, 0, nullptr, nullptr);
+	std::string utf8(size > 0 ? size - 1 : 0, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, id, -1, utf8.data(), size, nullptr, nullptr);
+	CoTaskMemFree(id);
+	return utf8;
+}
+
+/**
+ * The mic to record for "default": Windows' default microphone, unless that is Stereo Mix (it
+ * would put the game and Discord in twice, 11-08). Then the communications default, or the
+ * device that looks most like a microphone, by id. "default" when Windows' own is fine or
+ * there is nothing better.
+ */
+std::string default_mic()
+{
+	HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	std::string mic = "default";
+	IMMDeviceEnumerator *devices = nullptr;
+	IMMDevice *device = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+				       __uuidof(IMMDeviceEnumerator), (void **)&devices)) &&
+	    SUCCEEDED(devices->GetDefaultAudioEndpoint(eCapture, eConsole, &device))) {
+		bool replace = mic_rank(device) == 0;
+		device->Release();
+		if (replace && SUCCEEDED(devices->GetDefaultAudioEndpoint(eCapture, eCommunications, &device))) {
+			if (mic_rank(device) > 0)
+				mic = device_id(device);
+			device->Release();
+		}
+		IMMDeviceCollection *all = nullptr;
+		if (replace && mic == "default" && SUCCEEDED(devices->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &all))) {
+			UINT count = 0;
+			int best = 0;
+			all->GetCount(&count);
+			for (UINT i = 0; i < count; i++) {
+				if (FAILED(all->Item(i, &device)))
+					continue;
+				int rank = mic_rank(device);
+				if (rank > best) {
+					best = rank;
+					mic = device_id(device);
+				}
+				device->Release();
+			}
+			all->Release();
+		}
+		if (mic.empty())
+			mic = "default";
+	}
+	if (devices)
+		devices->Release();
+	if (SUCCEEDED(com))
+		CoUninitialize();
+	return mic;
+}
+
 /** "mics": the microphones the app may name in an audio entry's "mic". */
 void list_mics(long long id)
 {
@@ -914,6 +1002,11 @@ obs_source_t *make_audio_source(obs_data_t *a, std::string &why)
 				blog(LOG_WARNING, "[recorder] mic %s not found: the default one", device.c_str());
 				device = "default";
 			}
+		}
+		if (device == "default") {
+			device = default_mic();
+			if (device != "default")
+				blog(LOG_INFO, "[recorder] Windows' default mic is Stereo Mix: %s instead", device.c_str());
 		}
 		obs_data_set_string(s, "device_id", device.c_str());
 		source = obs_source_create_private("wasapi_input_capture", name.c_str(), s);

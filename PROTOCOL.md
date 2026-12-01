@@ -62,7 +62,9 @@ A command may carry a numeric `id`; the event that answers it carries the same `
   - `db`: optional, the source's volume in dB (0, the default, is as captured), applied to its
     own track and the mix alike.
   - `mic`: an id from `mics`, or `default` (Windows' default microphone). One that is gone
-    (unplugged) records from the default microphone instead.
+    (unplugged) records from the default microphone instead. When Windows' default is Stereo Mix
+    (it records what the speakers play, so the game and apps would be in twice), `default`
+    records the communications default or the device most like a microphone instead.
 - `ring`: Hybrid MP4 files of `seconds` each (a multiple of `keyint`) in `dir`. The helper never
   deletes them: the app does.
 - `game`: optional. The whole game as one Hybrid MP4 from the same encoders.

@@ -115,7 +115,8 @@ Prebuilt obs-deps: https://github.com/obsproject/obs-deps/releases/tag/$depsTag
 $commit = git rev-parse --verify --quiet HEAD
 if (-not $commit) {
   $source = "uncommitted: built before this project's first commit"
-} elseif (git status --porcelain) {
+# obs-studio's own edits are this repository's patches/, applied above: not uncommitted work.
+} elseif (git status --porcelain --ignore-submodules=dirty) {
   $source = "commit $commit, with uncommitted changes"
 } else {
   $source = "commit $commit"

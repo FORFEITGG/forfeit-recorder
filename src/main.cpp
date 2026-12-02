@@ -36,7 +36,7 @@
 #include <thread>
 #include <vector>
 
-#define RECORDER_VERSION "0.1.5"
+#define RECORDER_VERSION "0.1.6"
 #define PROTOCOL_VERSION 1
 
 namespace {
@@ -375,26 +375,63 @@ std::vector<std::string> monitor_ids(HMONITOR monitor)
 	return ids;
 }
 
-/** monitor capture's id for the monitor that holds `window`, else for the primary monitor,
- * taken from the source's own list so it always matches. Empty when it lists neither. */
-std::string pick_monitor(const std::string &window, HMONITOR &picked)
+/** monitor capture's own id for a monitor, taken from the source's list so it always matches.
+ * Empty when it doesn't list it. */
+std::string listed_id(HMONITOR monitor)
 {
 	std::string id;
 	obs_properties_t *props = obs_get_source_properties("monitor_capture");
 	obs_property_t *list = props ? obs_properties_get(props, "monitor_id") : nullptr;
+	for (const std::string &candidate : monitor_ids(monitor))
+		for (size_t i = 0; id.empty() && list && i < obs_property_list_item_count(list); i++)
+			if (candidate == obs_property_list_item_string(list, i))
+				id = candidate;
+	obs_properties_destroy(props);
+	return id;
+}
+
+/** monitor capture's id for the monitor that holds `window`, else for the primary monitor.
+ * Empty when it lists neither. */
+std::string pick_monitor(const std::string &window, HMONITOR &picked)
+{
+	std::string id;
 	HWND hwnd = find_window(window);
 	HMONITOR primary = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
 	for (HMONITOR m : {hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) : primary, primary})
-		for (const std::string &candidate : monitor_ids(m))
-			for (size_t i = 0; id.empty() && list && i < obs_property_list_item_count(list); i++)
-				if (candidate == obs_property_list_item_string(list, i)) {
-					id = candidate;
-					picked = m;
-				}
-	obs_properties_destroy(props);
+		if (id.empty() && !(id = listed_id(m)).empty())
+			picked = m;
 	blog(LOG_INFO, "[recorder] monitor %s (%s)", id.c_str(),
 	     !hwnd ? "no such window: primary" : picked == primary ? "the window's, primary" : "the window's");
 	return id;
+}
+
+/** The monitor the player is using: the one of the window in front, or the pointer's while
+ * the desktop or the taskbar is in front (they span every monitor). */
+HMONITOR front_monitor()
+{
+	HWND hwnd = GetForegroundWindow();
+	char cls[32] = "";
+	if (hwnd)
+		GetClassNameA(hwnd, cls, sizeof(cls));
+	POINT pointer;
+	if ((!hwnd || !strcmp(cls, "Progman") || !strcmp(cls, "WorkerW") || !strcmp(cls, "Shell_TrayWnd") ||
+	     !strcmp(cls, "Shell_SecondaryTrayWnd")) &&
+	    GetCursorPos(&pointer))
+		return MonitorFromPoint(pointer, MONITOR_DEFAULTTOPRIMARY);
+	return hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
+/** The executable of the window in front ("FortniteClient-Win64-Shipping.exe"), or empty. */
+std::string front_exe()
+{
+	HWND hwnd = GetForegroundWindow();
+	if (!hwnd)
+		return "";
+	struct dstr exe = {0};
+	ms_get_window_exe(&exe, hwnd);
+	std::string name = exe.array ? exe.array : "";
+	dstr_free(&exe);
+	return name;
 }
 
 /** The monitor an id the app gave names, or null. */
@@ -502,6 +539,17 @@ struct Recording {
 	bool crop_to_window = false;
 	std::string window;
 	HMONITOR monitor = nullptr;
+	// Monitor capture that follows the monitor in use (video.monitor "follow"): its method and
+	// cursor, and the next monitor's capture, under the current one until it has a picture.
+	bool follow = false;
+	int monitor_method = 0;
+	bool cursor = true;
+	obs_source_t *next_video = nullptr;
+	obs_sceneitem_t *next_item = nullptr;
+	HMONITOR next_monitor = nullptr;
+	int next_seconds = 0;
+	// The executable in front, as last told to the app (`front`).
+	std::string front_exe;
 	std::vector<obs_source_t *> audio;
 	obs_encoder_t *venc = nullptr;
 	std::vector<obs_encoder_t *> aenc;
@@ -741,6 +789,7 @@ void release(Recording *r)
 	for (obs_source_t *s : r->audio)
 		obs_source_release(s);
 	obs_source_release(r->video);
+	obs_source_release(r->next_video);
 	obs_scene_release(r->scene);
 	delete r;
 }
@@ -784,6 +833,7 @@ obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &wh
 	r->crop_to_window = false;
 	r->monitor = nullptr;
 	r->monitor_capture = false;
+	r->follow = false;
 	obs_data_t *s = obs_data_create();
 	obs_source_t *source = nullptr;
 	if (kind == "game") {
@@ -832,18 +882,30 @@ obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &wh
 		std::string method = obs_data_get_string(video, "method");
 		int m = method.empty() || method == "auto" ? 0 : method == "dxgi" ? 1 : method == "wgc" ? 2 : -1;
 		std::string id = obs_data_get_string(video, "monitor");
+		// "follow": the monitor in use now, and whichever the player moves to (follow_front).
 		// No id: the monitor League is on (exclusive fullscreen included), else the primary.
-		if (id.empty())
+		r->follow = id == "follow";
+		if (r->follow) {
+			r->monitor = front_monitor();
+			id = listed_id(r->monitor);
+			if (id.empty())
+				id = pick_monitor("", r->monitor);
+		} else if (id.empty()) {
 			id = pick_monitor(r->window, r->monitor);
-		else
+		} else {
 			r->monitor = monitor_by_id(id);
+		}
 		r->crop_to_window = obs_data_get_bool(video, "cropToWindow");
+		r->monitor_method = m;
+		r->cursor = obs_data_get_bool(video, "cursor");
 		if (m < 0) {
 			why = "video.method must be auto, dxgi or wgc";
 		} else if (id.empty()) {
 			why = "no monitor to capture";
 		} else if (r->crop_to_window && r->window.empty()) {
 			why = "video.cropToWindow needs video.window";
+		} else if (r->crop_to_window && r->follow) {
+			why = "video.cropToWindow can't follow the monitor in use";
 		} else {
 			obs_data_set_string(s, "monitor_id", id.c_str());
 			obs_data_set_int(s, "method", m);
@@ -1024,9 +1086,26 @@ obs_source_t *make_audio_source(obs_data_t *a, std::string &why)
 		if (source && obs_data_get_bool(a, "mono"))
 			obs_source_set_flags(source, OBS_SOURCE_FLAG_FORCE_MONO);
 	} else if (obs_data_get_bool(a, "desktop")) {
-		// Everything the default speakers play: a recording of the desktop, not of one game.
-		obs_data_set_string(s, "device_id", "default");
-		source = obs_source_create_private("wasapi_output_capture", name.c_str(), s);
+		// Everything the PC plays: a recording of the desktop, not of one game. With "except",
+		// everything but that process tree (the app's own sounds, such as its clip chime), through
+		// process loopback in exclude mode (patches/win-wasapi-exclude-process.patch).
+		long long except = int_in(a, "except", 1, 0xFFFFFFFFLL, 0);
+		HANDLE process = except > 0 ? OpenProcess(SYNCHRONIZE, FALSE, (DWORD)except) : nullptr;
+		bool exclude = process && obs_source_get_display_name("wasapi_process_output_capture");
+		if (process)
+			CloseHandle(process);
+		if (except < 0) {
+			why = "audio.except must be a process id";
+		} else if (exclude) {
+			obs_data_set_int(s, "exclude_process", except);
+			source = obs_source_create_private("wasapi_process_output_capture", name.c_str(), s);
+		} else {
+			if (except > 0)
+				blog(LOG_WARNING, "[recorder] desktop sound can't leave out process %lld: all of it",
+				     except);
+			obs_data_set_string(s, "device_id", "default");
+			source = obs_source_create_private("wasapi_output_capture", name.c_str(), s);
+		}
 	} else {
 		why = "audio entries need app, mic or desktop";
 	}
@@ -1367,6 +1446,154 @@ void check_hook(Recording *r)
 		use_fallback(r, "did not hook");
 }
 
+/** Once a second, monitor capture with "follow": the player moved to another monitor, so its
+ * capture is added under the current one and takes over, in the same files, once it shows a
+ * picture (or after 3 s: a monitor that stays black is still the one in use). */
+void follow_front(Recording *r)
+{
+	if (r->next_item) {
+		if (obs_source_get_width(r->next_video) == 0 && ++r->next_seconds < 3)
+			return;
+		obs_sceneitem_remove(r->item);
+		obs_source_release(r->video);
+		r->video = r->next_video;
+		r->item = r->next_item;
+		r->monitor = r->next_monitor;
+		r->next_video = nullptr;
+		r->next_item = nullptr;
+		blog(LOG_INFO, "[recorder] following the monitor in use: %s", listed_id(r->monitor).c_str());
+		return;
+	}
+	if (!r->follow || !r->monitor_capture)
+		return;
+	HMONITOR monitor = front_monitor();
+	std::string id = monitor == r->monitor ? "" : listed_id(monitor);
+	if (id.empty())
+		return;
+	obs_data_t *s = obs_data_create();
+	obs_data_set_string(s, "monitor_id", id.c_str());
+	obs_data_set_int(s, "method", r->monitor_method);
+	obs_data_set_bool(s, "capture_cursor", r->cursor);
+	obs_source_t *source = obs_source_create_private("monitor_capture", "game", s);
+	obs_data_release(s);
+	if (!source)
+		return;
+	obs_sceneitem_t *item = obs_scene_add(r->scene, source);
+	vec2 bounds;
+	obs_sceneitem_get_bounds(r->item, &bounds);
+	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
+	obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
+	obs_sceneitem_set_bounds(item, &bounds);
+	obs_sceneitem_set_visible(item, r->front);
+	// Shown (so it starts capturing) but under the current picture until it takes over.
+	obs_sceneitem_set_order(item, OBS_ORDER_MOVE_BOTTOM);
+	r->next_video = source;
+	r->next_item = item;
+	r->next_monitor = monitor;
+	r->next_seconds = 0;
+}
+
+/** Once a second: tells the app which executable is in front when that changes, so a clip
+ * taken with its key can carry the game the player was looking at. */
+void report_front(Recording *r)
+{
+	std::string exe = front_exe();
+	if (exe == r->front_exe)
+		return;
+	r->front_exe = exe;
+	obs_data_t *data = event("front");
+	obs_data_set_string(data, "exe", exe.c_str());
+	emit(data);
+}
+
+/** "game_start": the whole game as one file from now on, beside the running ring. It begins on
+ * the next keyframe; `game` says when. */
+void start_game_file(long long id, obs_data_t *cmd)
+{
+	std::string path = obs_data_get_string(cmd, "path");
+	if (!rec) {
+		error(id, "not_recording", "nothing is recording");
+		return;
+	}
+	if (rec->game) {
+		error(id, "busy", "a whole-game file is already being written");
+		return;
+	}
+	if (path.empty()) {
+		error(id, "bad_command", "game_start needs path");
+		return;
+	}
+	obs_data_t *gs = obs_data_create();
+	obs_data_set_string(gs, "path", path.c_str());
+	obs_output_t *game = make_output("game", gs, rec);
+	obs_data_release(gs);
+	if (!game) {
+		error(id, "start_failed", "the game output could not be created");
+		return;
+	}
+	rec->game_started = false;
+	obs_output_add_packet_callback(game, game_packet, rec);
+	if (!obs_output_start(game)) {
+		const char *last = obs_output_get_last_error(game);
+		error(id, "start_failed", std::string("the game file could not start: ") + (last ? last : ""));
+		obs_output_remove_packet_callback(game, game_packet, rec);
+		obs_output_release(game);
+		return;
+	}
+	{
+		std::lock_guard lock(rec_mutex);
+		rec->game = game;
+	}
+	emit(event("game_started", id));
+}
+
+/** "game_stop": closes the whole-game file; the ring goes on. */
+void stop_game_file(long long id)
+{
+	if (!rec || !rec->game) {
+		error(id, "no_game", "no whole-game file is being written");
+		return;
+	}
+	obs_output_t *game = rec->game;
+	obs_output_stop(game);
+	wait_inactive(game);
+	{
+		std::lock_guard lock(rec_mutex);
+		rec->game = nullptr;
+	}
+	obs_output_remove_packet_callback(game, game_packet, rec);
+	obs_output_release(game);
+	emit(event("game_stopped", id));
+}
+
+/** "monitors": what monitor capture can record, with monitor capture's own ids. */
+void list_monitors(long long id)
+{
+	obs_data_t *data = event("monitors", id);
+	obs_data_array_t *items = obs_data_array_create();
+	obs_properties_t *props = obs_get_source_properties("monitor_capture");
+	obs_property_t *list = props ? obs_properties_get(props, "monitor_id") : nullptr;
+	for (size_t i = 0; list && i < obs_property_list_item_count(list); i++) {
+		const char *monitor_id = obs_property_list_item_string(list, i);
+		MONITORINFO mi = {sizeof(mi)};
+		HMONITOR monitor = monitor_by_id(monitor_id);
+		if (!monitor || !GetMonitorInfoW(monitor, &mi))
+			continue;
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "id", monitor_id);
+		obs_data_set_string(item, "name", obs_property_list_item_name(list, i));
+		obs_data_set_int(item, "width", mi.rcMonitor.right - mi.rcMonitor.left);
+		obs_data_set_int(item, "height", mi.rcMonitor.bottom - mi.rcMonitor.top);
+		obs_data_set_bool(item, "primary", (mi.dwFlags & MONITORINFOF_PRIMARY) != 0);
+		obs_data_array_push_back(items, item);
+		obs_data_release(item);
+	}
+	obs_properties_destroy(props);
+	obs_data_set_array(data, "monitors", items);
+	obs_data_array_release(items);
+	emit(data);
+}
+
 void add_mark(long long id, obs_data_t *cmd)
 {
 	if (!rec || !rec->game) {
@@ -1394,12 +1621,14 @@ void stats_loop(std::atomic<bool> &running)
 	while (running) {
 		os_sleep_ms(250);
 		// Once a second: the game's window may move or resize (re-crop), game capture may not
-		// have hooked it.
+		// have hooked it, the player may have moved to another monitor or app.
 		if (++tick % 4 == 0) {
 			std::lock_guard lock(rec_mutex);
 			if (rec) {
 				update_crop(rec);
 				check_hook(rec);
+				follow_front(rec);
+				report_front(rec);
 			}
 		}
 		if (tick % 20)
@@ -1534,6 +1763,12 @@ int main(int argc, char **argv)
 			game_front(id, cmd);
 		else if (op == "mics")
 			list_mics(id);
+		else if (op == "monitors")
+			list_monitors(id);
+		else if (op == "game_start")
+			start_game_file(id, cmd);
+		else if (op == "game_stop")
+			stop_game_file(id);
 		else if (op == "quit") {
 			obs_data_release(cmd);
 			break;

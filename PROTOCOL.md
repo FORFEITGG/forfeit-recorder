@@ -49,8 +49,13 @@ A command may carry a numeric `id`; the event that answers it carries the same `
   most video memory. When the game named in `video.window` draws on another GPU, `start` answers
   `error` with `code` `adapter` and that GPU's `luid`: start the helper again with it.
 - Monitor capture (`"source": "monitor"`), all optional:
-  - `video.monitor`: OBS's id of the monitor. Empty or missing: the monitor that holds the
-    window named in `video.window` (exclusive fullscreen too), else the primary monitor.
+  - `video.monitor`: OBS's id of the monitor (as `monitors` lists it). Empty or missing: the
+    monitor that holds the window named in `video.window` (exclusive fullscreen too), else the
+    primary monitor. `"follow"`: the monitor in use, the one of the window in front (the
+    pointer's while the desktop or the taskbar is in front), checked every second; when the
+    player moves to another monitor its capture takes over in the same files, once it shows a
+    picture. A monitor of another shape is letterboxed into the canvas, never stretched. Since
+    0.1.6.
   - `video.method`: `auto` (default, OBS's choice), `dxgi` (Desktop Duplication: no yellow
     border on Windows 10) or `wgc` (Windows Graphics Capture).
   - `video.cropToWindow`: `true` crops the picture to the client area of the `video.window`
@@ -71,6 +76,10 @@ A command may carry a numeric `id`; the event that answers it carries the same `
   - `desktop`: `true` records everything Windows' default speakers play (every app's sound, so
     an `app` entry beside it would be in the mix twice). For recordings of the desktop. Since
     0.1.5; older helpers answer `error`.
+  - `except`: with `desktop`, a process id whose process tree is left out (the app's own
+    sounds, such as a chime when a clip is taken), through Windows' process loopback in exclude
+    mode. A process that is gone, or a Windows without process loopback (before 10 2004),
+    records all of it instead. Since 0.1.6; older helpers ignore it.
 - `ring`: Hybrid MP4 files of `seconds` each (a multiple of `keyint`) in `dir`. The helper never
   deletes them: the app does.
 - `game`: optional. The whole game as one Hybrid MP4 from the same encoders.
@@ -85,6 +94,20 @@ Answer: `started` with `encoder` (the OBS encoder id), `codec` and `capture`, or
 monitor capture the picture goes black and the audio keeps going, so it never records what the
 player switched to. `"front": true` brings the picture back. Other captures record only the game
 and ignore it. Each recording starts in front. No answer.
+
+### `game_start`, `game_stop`
+
+`{"op": "game_start", "id": 3, "path": "D:/Videos/Rewind/Fortnite/2026-12-02 20-15-00/match.mp4"}`
+starts the whole game as one file on a running recording, from the same encoders as the ring,
+which goes on untouched (a match that begins while the desktop already records). Answer:
+`game_started`; the file begins on the next keyframe and `game` says when. `{"op": "game_stop"}`
+closes it, the ring still going. Answer: `game_stopped`. Errors: `not_recording`, `busy` (a
+file is already being written), `no_game`. Since 0.1.6.
+
+### `monitors`
+
+`{"op": "monitors", "id": 4}` lists what monitor capture can record. Answer: `monitors` with
+`monitors` (`[{id, name, width, height, primary}]`, physical pixels). Since 0.1.6.
 
 ### `mark`
 
@@ -111,7 +134,9 @@ and ignore it. Each recording starts in front. No answer.
 | `hotkey` | `name` (`clip` or `mark`), `at` (wall-clock ms); the helper also plays a short tick |
 | `stats` | every 5 s while recording: `fps`, `frames`, `lagged`, `skipped`, `dropped`, `cpu` (% of the whole CPU), `memMB`, `source` (the window is being captured) |
 | `mics` | `mics`: `[{id, name}]`, `default` first |
-| `marked`, `stopped` | |
+| `monitors` | `monitors`: `[{id, name, width, height, primary}]` |
+| `front` | `exe`: while recording, the executable of the window in front, each time it changes (empty when there is none) |
+| `marked`, `stopped`, `game_started`, `game_stopped` | |
 | `error` | `code`, `message` (`output_stopped` also has `output` and `status`) |
 
 `video.method`, `video.cropToWindow`, `game_front`, `capture`, `mics`, game capture, `--adapter`,

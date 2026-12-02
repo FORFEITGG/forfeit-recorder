@@ -1,0 +1,127 @@
+diff --git a/plugins/win-wasapi/win-wasapi.cpp b/plugins/win-wasapi/win-wasapi.cpp
+index bcd6094..6c58342 100644
+--- a/plugins/win-wasapi/win-wasapi.cpp
++++ b/plugins/win-wasapi/win-wasapi.cpp
+@@ -165,6 +165,8 @@ class WASAPISource {
+ 	string executable;
+ 	HWND hwnd = NULL;
+ 	DWORD process_id = 0;
++	// Process output of everything but this process tree (exclude mode), not of one window.
++	DWORD exclude_process = 0;
+ 	const SourceType sourceType;
+ 	std::atomic<bool> useDeviceTiming = false;
+ 	std::atomic<bool> isDefaultDevice = false;
+@@ -241,7 +243,7 @@ class WASAPISource {
+ 
+ 	static ComPtr<IMMDevice> InitDevice(IMMDeviceEnumerator *enumerator, bool isDefaultDevice, SourceType type,
+ 					    const string device_id);
+-	static ComPtr<IAudioClient> InitClient(IMMDevice *device, SourceType type, DWORD process_id,
++	static ComPtr<IAudioClient> InitClient(IMMDevice *device, SourceType type, DWORD process_id, bool exclude,
+ 					       PFN_ActivateAudioInterfaceAsync activate_audio_interface_async,
+ 					       speaker_layout &speakers, audio_format &format, uint32_t &sampleRate);
+ 	static void InitFormat(const WAVEFORMATEX *wfex, enum speaker_layout &speakers, enum audio_format &format,
+@@ -260,6 +262,7 @@ class WASAPISource {
+ 		string window_class;
+ 		string title;
+ 		string executable;
++		DWORD exclude_process;
+ 	};
+ 
+ 	UpdateParams BuildUpdateParams(obs_data_t *settings);
+@@ -495,6 +498,7 @@ WASAPISource::UpdateParams WASAPISource::BuildUpdateParams(obs_data_t *settings)
+ 	params.window_class.clear();
+ 	params.title.clear();
+ 	params.executable.clear();
++	params.exclude_process = (DWORD)obs_data_get_int(settings, "exclude_process");
+ 	if (sourceType != SourceType::Input) {
+ 		const char *const window = obs_data_get_string(settings, OPT_WINDOW);
+ 		char *window_class = nullptr;
+@@ -532,6 +536,7 @@ void WASAPISource::UpdateSettings(UpdateParams &&params)
+ 	window_class = std::move(params.window_class);
+ 	title = std::move(params.title);
+ 	executable = std::move(params.executable);
++	exclude_process = params.exclude_process;
+ }
+ 
+ void WASAPISource::LogSettings()
+@@ -560,7 +565,8 @@ void WASAPISource::Update(obs_data_t *settings)
+ 
+ 	const bool restart = (sourceType == SourceType::ProcessOutput)
+ 				     ? ((priority != params.priority) || (window_class != params.window_class) ||
+-					(title != params.title) || (executable != params.executable))
++					(title != params.title) || (executable != params.executable) ||
++					(exclude_process != params.exclude_process))
+ 				     : (device_id.compare(params.device_id) != 0);
+ 
+ 	UpdateSettings(std::move(params));
+@@ -577,7 +583,8 @@ void WASAPISource::OnWindowChanged(obs_data_t *settings)
+ 
+ 	const bool restart = (sourceType == SourceType::ProcessOutput)
+ 				     ? ((priority != params.priority) || (window_class != params.window_class) ||
+-					(title != params.title) || (executable != params.executable))
++					(title != params.title) || (executable != params.executable) ||
++					(exclude_process != params.exclude_process))
+ 				     : (device_id.compare(params.device_id) != 0);
+ 
+ 	UpdateSettings(std::move(params));
+@@ -657,7 +664,7 @@ static DWORD GetSpeakerChannelMask(speaker_layout layout)
+ 	return (DWORD)layout;
+ }
+ 
+-ComPtr<IAudioClient> WASAPISource::InitClient(IMMDevice *device, SourceType type, DWORD process_id,
++ComPtr<IAudioClient> WASAPISource::InitClient(IMMDevice *device, SourceType type, DWORD process_id, bool exclude,
+ 					      PFN_ActivateAudioInterfaceAsync activate_audio_interface_async,
+ 					      speaker_layout &speakers, audio_format &format, uint32_t &samples_per_sec)
+ {
+@@ -696,7 +703,8 @@ ComPtr<IAudioClient> WASAPISource::InitClient(IMMDevice *device, SourceType type
+ 		audioclientActivationParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+ 		audioclientActivationParams.ProcessLoopbackParams.TargetProcessId = process_id;
+ 		audioclientActivationParams.ProcessLoopbackParams.ProcessLoopbackMode =
+-			PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
++			exclude ? PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
++				: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+ 		PROPVARIANT activateParams{};
+ 		activateParams.vt = VT_BLOB;
+ 		activateParams.blob.cbSize = sizeof(audioclientActivationParams);
+@@ -856,7 +864,12 @@ void WASAPISource::Initialize()
+ 	ComPtr<IMMDevice> device;
+ 	if (sourceType == SourceType::ProcessOutput) {
+ 		device_name = "[VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK]";
+-
++	}
++	if (sourceType == SourceType::ProcessOutput && exclude_process) {
++		// Everything the PC plays but this process tree: no window to find or to lose.
++		hwnd = NULL;
++		process_id = exclude_process;
++	} else if (sourceType == SourceType::ProcessOutput) {
+ 		hwnd = ms_find_window(INCLUDE_MINIMIZED, priority, window_class.c_str(), title.c_str(),
+ 				      executable.c_str());
+ 		if (!hwnd) {
+@@ -878,7 +891,8 @@ void WASAPISource::Initialize()
+ 
+ 	ResetEvent(receiveSignal);
+ 
+-	ComPtr<IAudioClient> temp_client = InitClient(device, sourceType, process_id, activate_audio_interface_async,
++	ComPtr<IAudioClient> temp_client = InitClient(device, sourceType, process_id, exclude_process != 0,
++						      activate_audio_interface_async,
+ 						      speakers, format, sampleRate);
+ 	if (sourceType == SourceType::DeviceOutput) {
+ 		ClearBuffer(device);
+@@ -907,7 +921,7 @@ void WASAPISource::Initialize()
+ 	blog(LOG_INFO, "WASAPI: Device '%s' [%" PRIu32 " Hz] initialized (source: %s)", device_name.c_str(), sampleRate,
+ 	     obs_source_get_name(source));
+ 
+-	if (sourceType == SourceType::ProcessOutput && !hooked) {
++	if (sourceType == SourceType::ProcessOutput && hwnd && !hooked) {
+ 		hooked = true;
+ 
+ 		signal_handler_t *sh = obs_source_get_signal_handler(source);
+@@ -1002,7 +1016,7 @@ bool WASAPISource::ProcessCaptureData()
+ 	UINT captureSize = 0;
+ 
+ 	while (true) {
+-		if ((sourceType == SourceType::ProcessOutput) && !IsWindow(hwnd)) {
++		if ((sourceType == SourceType::ProcessOutput) && hwnd && !IsWindow(hwnd)) {
+ 			blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData] window disappeared");
+ 			return false;
+ 		}

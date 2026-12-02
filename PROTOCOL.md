@@ -68,6 +68,9 @@ A command may carry a numeric `id`; the event that answers it carries the same `
     (unplugged) records from the default microphone instead. When Windows' default is Stereo Mix
     (it records what the speakers play, so the game and apps would be in twice), `default`
     records the communications default or the device most like a microphone instead.
+  - `desktop`: `true` records everything Windows' default speakers play (every app's sound, so
+    an `app` entry beside it would be in the mix twice). For recordings of the desktop. Since
+    0.1.5; older helpers answer `error`.
 - `ring`: Hybrid MP4 files of `seconds` each (a multiple of `keyint`) in `dir`. The helper never
   deletes them: the app does.
 - `game`: optional. The whole game as one Hybrid MP4 from the same encoders.

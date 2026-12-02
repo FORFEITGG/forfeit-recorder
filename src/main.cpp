@@ -36,7 +36,7 @@
 #include <thread>
 #include <vector>
 
-#define RECORDER_VERSION "0.1.4"
+#define RECORDER_VERSION "0.1.5"
 #define PROTOCOL_VERSION 1
 
 namespace {
@@ -1023,8 +1023,12 @@ obs_source_t *make_audio_source(obs_data_t *a, std::string &why)
 		source = obs_source_create_private("wasapi_input_capture", name.c_str(), s);
 		if (source && obs_data_get_bool(a, "mono"))
 			obs_source_set_flags(source, OBS_SOURCE_FLAG_FORCE_MONO);
+	} else if (obs_data_get_bool(a, "desktop")) {
+		// Everything the default speakers play: a recording of the desktop, not of one game.
+		obs_data_set_string(s, "device_id", "default");
+		source = obs_source_create_private("wasapi_output_capture", name.c_str(), s);
 	} else {
-		why = "audio entries need app or mic";
+		why = "audio entries need app, mic or desktop";
 	}
 	obs_data_release(s);
 	if (source) {

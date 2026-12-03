@@ -15,7 +15,9 @@ from, and optionally the whole game. It never connects to the internet.
 
 GPL-2.0-or-later, like libobs ([LICENSE](LICENSE)). Built on OBS Studio 33.0.1
 ([obs-studio](obs-studio), a submodule at that tag), changed only by the patches in
-[patches](patches) (win-capture no longer downloads compatibility data from obsproject.com).
+[patches](patches): win-capture no longer downloads compatibility data from obsproject.com,
+desktop sound can leave one process out, the frame timer waits on a high-resolution timer
+instead of spinning, and Windows Graphics Capture takes at most two frames per recorded frame.
 The FORFEIT app itself is a separate program that runs this one; it does not link to it.
 
 `dist/forfeit-recorder` ships FFmpeg, built by obs-deps with `--enable-gpl --enable-version3`

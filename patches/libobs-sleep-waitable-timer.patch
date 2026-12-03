@@ -1,0 +1,63 @@
+diff --git a/libobs/util/platform-windows.c b/libobs/util/platform-windows.c
+index df4efb7..95b9787 100644
+--- a/libobs/util/platform-windows.c
++++ b/libobs/util/platform-windows.c
+@@ -335,6 +335,38 @@ void os_cpu_usage_info_destroy(os_cpu_usage_info_t *info)
+ 		bfree(info);
+ }
+ 
++/* One high-resolution waitable timer per thread, made on first use and closed when the
++ * thread ends (DllMain). NULL where Windows has none (before Windows 10 1803): Sleep then. */
++static __declspec(thread) HANDLE sleep_timer;
++static __declspec(thread) bool sleep_timer_tried;
++
++/* Time left to spin after the timer fires. Measured on Windows 11 (16 ms waits): the timer wakes
++ * 0.3 ms late at the median and up to 0.6 ms (2 ms with every core busy), so a smaller margin
++ * would start some frames late. Sleep(ms - 1) used to leave 1-2 ms of spinning. */
++#define SLEEP_TIMER_MARGIN_NS 1000000
++
++static bool sleep_on_timer(LONGLONG count_now, LONGLONG count_target, uint64_t freq)
++{
++	if (!sleep_timer_tried) {
++		sleep_timer_tried = true;
++		sleep_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++						     TIMER_ALL_ACCESS);
++	}
++	if (!sleep_timer)
++		return false;
++
++	const LONGLONG wait_100ns =
++		(LONGLONG)util_mul_div64(count_target - count_now, 10000000, freq) - SLEEP_TIMER_MARGIN_NS / 100;
++	if (wait_100ns > 0) {
++		LARGE_INTEGER due;
++		due.QuadPart = -wait_100ns; /* relative */
++		if (!SetWaitableTimerEx(sleep_timer, &due, 0, NULL, NULL, NULL, 0) ||
++		    WaitForSingleObject(sleep_timer, INFINITE) != WAIT_OBJECT_0)
++			return false;
++	}
++	return true;
++}
++
+ bool os_sleepto_ns(uint64_t time_target)
+ {
+ 	const uint64_t freq = get_clockfreq();
+@@ -346,7 +378,7 @@ bool os_sleepto_ns(uint64_t time_target)
+ 	const bool stall = count.QuadPart < count_target;
+ 	if (stall) {
+ 		const DWORD milliseconds = (DWORD)(((count_target - count.QuadPart) * 1000.0) / freq);
+-		if (milliseconds > 1)
++		if (!sleep_on_timer(count.QuadPart, count_target, freq) && milliseconds > 1)
+ 			Sleep(milliseconds - 1);
+ 
+ 		for (;;) {
+@@ -802,6 +834,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst_dll, DWORD reason, LPVOID reserved)
+ 		break;
+ 
+ 	case DLL_THREAD_DETACH:
++		if (sleep_timer) {
++			CloseHandle(sleep_timer);
++			sleep_timer = NULL;
++		}
+ #ifdef PTW32_STATIC_LIB
+ 		pthread_win32_thread_detach_np();
+ #endif

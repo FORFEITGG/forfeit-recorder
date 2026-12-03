@@ -36,7 +36,7 @@
 #include <thread>
 #include <vector>
 
-#define RECORDER_VERSION "0.1.6"
+#define RECORDER_VERSION "0.1.7"
 #define PROTOCOL_VERSION 1
 
 namespace {
@@ -340,6 +340,16 @@ bool reset_video(uint32_t base_w, uint32_t base_h, uint32_t out_w, uint32_t out_
 	ovi.range = VIDEO_RANGE_PARTIAL;
 	ovi.scale_type = OBS_SCALE_BICUBIC;
 	return obs_reset_video(&ovi) == OBS_VIDEO_SUCCESS;
+}
+
+/** Between recordings (the app starts us in champ select, minutes before the game) libobs still
+ * renders its canvas every frame: the smallest one, 10 times a second, until start_recording sets
+ * the real one. 10, not 1: changing video waits for the graphics thread's next frame, so at 1 fps
+ * a start could wait up to a second. Sources are made only after start sets the real fps (game
+ * capture and Windows Graphics Capture size their frame interval from it). */
+bool idle_video()
+{
+	return reset_video(64, 64, 64, 64, 10);
 }
 
 // ---------------------------------------------------------------- windows and monitors
@@ -873,6 +883,9 @@ obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &wh
 			obs_data_set_int(s, "priority", WINDOW_PRIORITY_EXE);
 			obs_data_set_bool(s, "cursor", obs_data_get_bool(video, "cursor"));
 			obs_data_set_bool(s, "client_area", true);
+			// 8-bit SDR frames from Windows, as on an SDR screen: on an HDR desktop no FP16
+			// copy and tone-mapping per frame (League draws in SDR); no change on an SDR one.
+			obs_data_set_bool(s, "force_sdr", true);
 			source = obs_source_create_private("window_capture", "game", s);
 			r->capture = "wgc";
 		}
@@ -910,6 +923,7 @@ obs_source_t *make_video_source(obs_data_t *video, Recording *r, std::string &wh
 			obs_data_set_string(s, "monitor_id", id.c_str());
 			obs_data_set_int(s, "method", m);
 			obs_data_set_bool(s, "capture_cursor", obs_data_get_bool(video, "cursor"));
+			obs_data_set_bool(s, "force_sdr", true); // as window capture
 			source = obs_source_create_private("monitor_capture", "game", s);
 			r->capture = m == 1 ? "dxgi" : m == 2 ? "wgc" : "monitor";
 			r->monitor_capture = true;
@@ -1351,6 +1365,7 @@ void start_recording(long long id, obs_data_t *cmd)
 
 	if (!why.empty()) {
 		release(r);
+		idle_video();
 		if (!wrong_gpu) {
 			error(id, "start_failed", why);
 			return;
@@ -1474,6 +1489,7 @@ void follow_front(Recording *r)
 	obs_data_set_string(s, "monitor_id", id.c_str());
 	obs_data_set_int(s, "method", r->monitor_method);
 	obs_data_set_bool(s, "capture_cursor", r->cursor);
+	obs_data_set_bool(s, "force_sdr", true); // as window capture
 	obs_source_t *source = obs_source_create_private("monitor_capture", "game", s);
 	obs_data_release(s);
 	if (!source)
@@ -1701,7 +1717,7 @@ int main(int argc, char **argv)
 	obs_audio_info2 oai = {};
 	oai.samples_per_sec = 48000;
 	oai.speakers = SPEAKERS_STEREO;
-	if (!obs_reset_audio2(&oai) || !reset_video(1920, 1080, 1920, 1080, 60)) {
+	if (!obs_reset_audio2(&oai) || !idle_video()) {
 		error(0, "startup", "audio or video could not start");
 		obs_shutdown();
 		return 1;
@@ -1755,7 +1771,11 @@ int main(int argc, char **argv)
 		if (op == "start")
 			start_recording(id, cmd);
 		else if (op == "stop") {
-			stop_recording();
+			if (rec) {
+				stop_recording();
+				if (!idle_video())
+					blog(LOG_WARNING, "[recorder] video could not go back to idle");
+			}
 			emit(event("stopped", id));
 		} else if (op == "mark")
 			add_mark(id, cmd);

@@ -146,3 +146,16 @@ all optional, so an app that never sends or reads them keeps working.
 
 Times in a file map to the wall clock as `start + t`: the file's timeline begins at its first
 frame.
+
+## Linux
+
+The same commands and events, with these differences (README, Linux):
+
+- `video.source` `game` records its `fallback` at once (no game capture); `started.capture` is
+  `pipewire` (Wayland), `xcomposite` (X11 window) or `xshm` (X11 monitor). On Wayland
+  `video.monitor` and `video.method` are left to the portal, where the player picks what to record.
+- `ready` has `gpuId` (the render node, such as `/dev/dri/renderD128`) instead of `gpuLuid`;
+  `--adapter` takes a render node, a PCI id or a PCI slot. `started` has no `gameGpu` or
+  `screenGpu`, and `start` never answers `adapter`.
+- `ready.encoders[].name`: `nvenc`, `vaapi` or `x264`.
+- `video.cropToWindow` is ignored.

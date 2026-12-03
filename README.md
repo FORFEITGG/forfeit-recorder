@@ -3,6 +3,7 @@
 The recorder of the FORFEIT app for Windows: a small program that records League of Legends
 with **libobs, the engine of [OBS Studio](https://obsproject.com)**, without OBS's interface.
 The FORFEIT app starts it during a game and drives it over stdin/stdout ([PROTOCOL.md](PROTOCOL.md)).
+It also builds on Linux ([below](#linux)).
 
 It captures the game itself (game capture, falling back on its own when that can't hook), the
 game's window (Windows Graphics Capture) or the monitor the game is on (Desktop Duplication or
@@ -39,6 +40,32 @@ cd forfeit-recorder
 prebuilt dependencies and the Visual C++ runtime (so a PC without the redistributable runs it),
 OBS's modules in `core`, and the licences. `build.ps1` applies `patches/` to the submodule
 first and writes the commit it was built from to `SOURCE.txt`.
+
+## Linux
+
+The same helper and protocol on Linux, against the system's libobs (31 or newer, with its
+headers) instead of the submodule: Wayland (tested on KDE Plasma) or X11. It needs CMake, a C++20
+compiler and the development files of libobs, PipeWire, libpulse, GIO, wayland-client, X11 with
+XRandR, and SIMDe.
+
+```sh
+./build.sh
+```
+
+`dist/forfeit-recorder` then holds the helper, `LICENSE`, `PROTOCOL.md` and `SOURCE.txt`;
+OBS's modules and FFmpeg come from the system. What differs from Windows:
+
+- Picture: on Wayland the desktop portal's PipeWire capture (the player picks the screen or window
+  once; the portal's restore token is kept in `~/.config/forfeit-recorder`), on X11 window
+  capture (XComposite) or monitor capture (XSHM). There is no game capture: `"source": "game"`
+  records its fallback.
+- Encoders: NVENC, VA-API, then x264. `--adapter` takes a render node (`renderD128`), a PCI id or
+  a PCI slot; there is no check of the GPU the game draws on.
+- Sound: an app's sound and the desktop without one process tree through PipeWire, the mic and
+  the whole desktop through PulseAudio (PipeWire's own server answers it).
+- Keys: on X11 as on Windows; on Wayland through the desktop portal's global shortcuts, else
+  KDE's KGlobalAccel. The window in front and the game's window come from a small KWin script on
+  KDE Wayland, and from the window manager's own list on X11.
 
 ## Game capture
 
